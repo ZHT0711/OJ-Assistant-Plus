@@ -44,8 +44,12 @@ jobs:
       - name: Create GitHub Preview Release
         run: |
           gh release create "${TAG}" "./${FILE}" \
+            --target "$GITHUB_SHA" \
             --title "预览版 ${DATE}" \
             --prerelease \
             --notes "每周自动构建的预览版，由最新 main 分支生成，未经完整测试。安装方式：在 VSCode 中「扩展 → 从 VSIX 安装」选择该文件。"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          FILE: ${{ steps.pkg.outputs.file }}
+          DATE: ${{ steps.pkg.outputs.date }}
