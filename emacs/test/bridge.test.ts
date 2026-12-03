@@ -1,33 +1,45 @@
-'use strict';
+import { test, TestContext } from 'node:test';
+import { strict as assert } from 'assert';
+import { promises as fs } from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { createService, AccountVault, SavedAccount, Vault, BackendRegistry, ServiceOptions } from '../bridge';
+import { SourceFile, ProblemInfo } from '../../src/model/Problem';
+import type { SubmissionRecord } from '../../src/account/submissions';
+import { Uri } from '../vscode';
+import axios from 'axios';
+import * as cheerio from 'cheerio';
+import { CookieJar } from 'tough-cookie';
+import { backends, platformAdapters } from '../../src/backend';
+import { SubmissionRejected } from '../../src/backend/submissionResponse';
 
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const fs = require('node:fs/promises');
-const os = require('node:os');
-const path = require('node:path');
-const { createService, AccountVault } = require('../bridge.cjs');
-
-class MemoryVault {
-    accounts = [];
-    async list() { return this.accounts; }
-    async save(account) { this.accounts = [account, ...this.accounts.filter(item => item.id !== account.id)]; }
+interface FixtureOptions extends ServiceOptions {
+    uploadRejection?: { status: number; headers?: Record<string, string>; data?: unknown };
+    uploadFailure?: boolean; delayUpload?: number; pending?: boolean;
+}
+class MemoryVault implements Vault {
+    accounts: SavedAccount[] = [];
+    async list(): Promise<SavedAccount[]> { return this.accounts; }
+    async save(account: SavedAccount): Promise<void> { this.accounts = [account, ...this.accounts.filter(item => item.id !== account.id)]; }
 }
 
-async function temporary(t) {
+async function temporary(t: TestContext): Promise<string> {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oj-emacs-中文 空格-'));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
     return root;
 }
-async function fixture(t, options = {}) {
+async function fixture(t: TestContext, options: FixtureOptions = {}) {
     const root = await temporary(t);
-    const instances = [];
+    const instances: FixtureOJ[] = [];
     class FixtureOJ {
-        constructor(config) { this.config = config; instances.push(this); }
-        async login() { return { user: this.config.credentials.username }; }
+        posts = 0;
+        source?: SourceFile;
+        constructor(public config: ConstructorParameters<BackendRegistry[string]>[0]) { instances.push(this); }
+        async login() { return { user: this.config.credentials?.username }; }
         listLanguages() { return [{ value: 4, label: 'C++17' }, { value: 7, label: 'Python3' }, { value: 9, label: 'JavaScript' }]; }
         async searchProblems() { return { problems: [{ id: 'P1001', title: '求和' }], hasMore: false }; }
-        async getProblem(info) { return { ...info, content: { title: '求和', desc: '<p>计算和</p>', sampleInput: ['1 2\n'], sampleOutput: ['3\n'] } }; }
-        async submit(source) {
+        async getProblem(info: ProblemInfo) { return { ...info, content: { title: '求和', desc: '<p>计算和</p>', input: '', output: '', sampleInput: ['1 2\n'], sampleOutput: ['3\n'] } }; }
+        async submit(source: SourceFile) {
             this.posts = (this.posts || 0) + 1;
             this.source = source;
             if (options.uploadRejection) { throw { response: options.uploadRejection }; }
@@ -51,7 +63,7 @@ async function fixture(t, options = {}) {
 test('practice cache, all seven languages, reimport and custom tests interoperate', async t => {
     const root = await temporary(t);
     const service = createService();
-    const call = (method, params = {}) => service.dispatch(method, { root, ...params });
+    const call = (method: string, params = {}) => service.dispatch(method, { root, ...params });
     const file = path.join(root, '题目.json');
     await fs.writeFile(file, JSON.stringify({ name: 'A + B', url: 'https://www.luogu.com.cn/problem/P1001',
         statement: '求和', tests: [{ input: '1 2\n', output: '3\n' }] }));
@@ -105,7 +117,7 @@ test('submission language, completion, source binding and secret-free files', as
     const record = await service.dispatch('submit', params);
     assert.equal(record.state, 'completed');
     assert.equal(record.recordId, '10001');
-    assert.equal(instances.at(-1).source.sourceType, 'js');
+    assert.equal(instances[instances.length - 1].source!.sourceType, 'js');
     assert.equal((await service.dispatch('account-list', { root })).problems[0].status, '✓ 已AC');
     assert.equal((await service.dispatch('source-info', { root, source: params.source })).kind, 'account');
     const config = await fs.readFile(path.join(root, '.oj-assistant/emacs.json'), 'utf8');
@@ -119,7 +131,7 @@ test('paused submissions block duplicate upload and resume after service restart
     const record = await service.dispatch('submit', params);
     assert.equal(record.state, 'paused');
     await assert.rejects(service.dispatch('submit', params), /未结束/);
-    assert.equal(instances.at(-1).posts, 1);
+    assert.equal(instances[instances.length - 1].posts, 1);
     const fresh = createService(serviceOptions);
     const resumed = await fresh.dispatch('resume', { root, id: record.localId });
     assert.equal(resumed.state, 'completed');
@@ -130,29 +142,32 @@ test('paused submissions block duplicate upload and resume after service restart
 test('stop waiting and resume reuse the existing submission', async t => {
     const { root, service, params, instances } = await fixture(t, { pending: true, pollInterval: 10 });
     const pending = service.dispatch('submit', params);
-    let record;
+    let record: SubmissionRecord | undefined;
     for (let i = 0; i < 100; i++) {
         [record] = await service.dispatch('history', { root });
         if (record?.state === 'waiting') { break; }
         await new Promise(resolve => setTimeout(resolve, 5));
     }
+    assert.ok(record);
     await service.dispatch('pause', { root, id: record.localId });
     assert.equal((await pending).state, 'paused');
-    assert.equal(instances.at(-1).posts, 1);
+    assert.equal(instances[instances.length - 1].posts, 1);
 });
 
 test('concurrent submits upload once and late upload IDs survive timeout', async t => {
     const { root, service, params, instances } = await fixture(t, { delayUpload: 80, uploadTimeout: 10 });
     const results = await Promise.allSettled([service.dispatch('submit', params), service.dispatch('submit', params)]);
     assert.equal(results.filter(result => result.status === 'rejected').length, 1);
-    const record = results.find(result => result.status === 'fulfilled').value;
+    const fulfilled = results.find((result): result is PromiseFulfilledResult<any> => result.status === 'fulfilled');
+    assert.ok(fulfilled);
+    const record = fulfilled.value;
     assert.equal(record.state, 'unknown');
     await assert.rejects(service.dispatch('submission-dismiss', { root, id: record.localId }), /仍在上传/);
     await new Promise(resolve => setTimeout(resolve, 130));
     const [saved] = await service.dispatch('history', { root });
     assert.equal(saved.recordId, '10001');
     assert.equal(saved.state, 'paused');
-    assert.equal(instances.at(-1).posts, 1);
+    assert.equal(instances[instances.length - 1].posts, 1);
     const completed = await service.dispatch('resume', { root, id: record.localId });
     assert.equal(completed.state, 'completed');
 });
@@ -167,7 +182,7 @@ test('uncertain upload can be acknowledged only explicitly', async t => {
 });
 
 test('explicit cooldown survives service restart and captcha does not require dismissing an uncertain upload', async t => {
-    const options = { uploadRejection: { status: 429, headers: { 'retry-after': '60' } } };
+    const options: FixtureOptions = { uploadRejection: { status: 429, headers: { 'retry-after': '60' } } };
     const { root, service, serviceOptions, params, instances } = await fixture(t, options);
     const record = await service.dispatch('submit', params);
     assert.equal(record.state, 'failed'); assert.equal(record.restriction, 'cooldown');
@@ -189,15 +204,11 @@ test('explicit cooldown survives service restart and captcha does not require di
 });
 
 test('all nine platform adapters inspect submit replies and LeetCode does not replay a challenged upload', async () => {
-    const axios = require('axios');
-    const cheerio = require('cheerio');
-    const { CookieJar } = require('tough-cookie');
-    const { backends, platformAdapters } = require('../../src/backend/index.ts');
-    const { SubmissionRejected } = require('../../src/backend/submissionResponse.ts');
     const original = { get: axios.get, post: axios.post, request: axios.request };
     try {
         for (const { id } of platformAdapters) {
-            const server = new backends[id]({ backend: id, credentials: {} });
+            // Fixture-only mutable seam for private platform caches and HTTP stubs.
+            const server: InstanceType<typeof backends[string]> & Record<string, any> = new backends[id]({ backend: id, credentials: {} });
             server.cookieJar = new CookieJar(); server.axiosConfig = {};
             server.questionIds = { '1000': '1000' };
             server.luoguGet = async () => '<meta name="csrf-token" content="fixture">';
@@ -207,19 +218,22 @@ test('all nine platform adapters inspect submit replies and LeetCode does not re
             server.fetchSubmitForm = async () => ({ action: '/submit.php', fields: {}, codeField: 'usercode' });
             server.getHtml = async () => '<form action="submit"><textarea name="source"></textarea></form>';
             server.extractToken = () => ({});
-            axios.get = async () => ({ status: 200, data: '<form><textarea></textarea></form>' });
+            axios.get = (async () => ({ status: 200, data: '<form><textarea></textarea></form>' })) as typeof axios.get;
             let uploads = 0;
             const reply = async () => { uploads++; return { status: 200, headers: {}, data: Buffer.from('<p>captcha required</p>') }; };
-            axios.post = reply; axios.request = reply;
-            const source = { id: '1000', contestId: '1', sourceType: 'cpp', code: 'int main(){}' };
-            await assert.rejects(() => server.submit(source), error => error instanceof SubmissionRejected && error.kind === 'captcha', id);
+            axios.post = reply as typeof axios.post; axios.request = reply as typeof axios.request;
+            // SAFETY: platform fixture submissions only use the filesystem URI members.
+            const source = new SourceFile('1000', '1', 'cpp', 'int main(){}', Uri.file(path.join(os.tmpdir(), 'fixture.cpp')) as unknown as SourceFile['uri']);
+            await assert.rejects(() => server.submit(source), (error: Error) => error instanceof SubmissionRejected && error.kind === 'captcha', id);
             assert.equal(uploads, 1, id);
         }
-        const leetcode = new backends.leetcode({ credentials: {} });
+        const leetcode: InstanceType<typeof backends[string]> & Record<string, any> = new backends.leetcode({ credentials: {} });
         leetcode.cookieJar = new CookieJar(); leetcode.questionIds = { '1000': '1000' };
         let uploads = 0;
-        axios.request = async () => { uploads++; return { status: 200, data: '<script>hash32; check(); parm_0;</script>' }; };
-        await assert.rejects(() => leetcode.submit({ id: '1000', sourceType: 'cpp', code: 'int main(){}' }), SubmissionRejected);
+        axios.request = (async () => { uploads++; return { status: 200, data: '<script>hash32; check(); parm_0;</script>' }; }) as typeof axios.request;
+        // SAFETY: this backend only reads filesystem members of the fixture URI.
+        const source = new SourceFile('1000', undefined, 'cpp', 'int main(){}', Uri.file(path.join(os.tmpdir(), 'fixture.cpp')) as unknown as SourceFile['uri']);
+        await assert.rejects(() => leetcode.submit(source), SubmissionRejected);
         assert.equal(uploads, 1);
     } finally { Object.assign(axios, original); }
 });
@@ -242,8 +256,8 @@ test('selected Emacs account never inherits a foreign VS Code endpoint or creden
         baseUrl: 'https://foreign.invalid', credentials: { username: 'foreign', password: 'foreign-secret' } }));
     const fresh = createService(serviceOptions);
     assert.equal((await fresh.dispatch('account-list', { root })).account, 'student');
-    assert.equal(instances.at(-1).config.baseUrl, undefined);
-    assert.equal(instances.at(-1).config.credentials.password, 'secret-value');
+    assert.equal(instances[instances.length - 1].config.baseUrl, undefined);
+    assert.equal(instances[instances.length - 1].config.credentials!.password, 'secret-value');
 });
 
 test('Windows DPAPI vault round-trips Unicode without plaintext on disk', { skip: process.platform !== 'win32' }, async t => {

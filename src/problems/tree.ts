@@ -14,7 +14,7 @@ export class ProblemNode {
         public readonly label: string,
         public readonly difficulty: string | undefined,
         public readonly entry?: ProblemListEntry,
-        public readonly kind?: 'hint' | 'loading' | 'more' | 'action-submit' | 'action-browser' | 'action-language' | 'action-init' | 'action-account' | 'action-tests' | 'action-history' | 'action-resume' | 'group',
+        public readonly kind?: 'hint' | 'loading' | 'more' | 'status' | 'group',
         /** For 'group' nodes: the assignment id whose problems it contains. */
         public readonly groupId?: string,
     ) { }
@@ -25,245 +25,146 @@ export class ProblemNode {
  * create a solution file with one click - the Problem Info view then shows
  * the statement automatically (the generated names follow pathParseRule).
  */
-export class ProblemTreeProvider implements vscode.TreeDataProvider<ProblemNode> {
-    private _onDidChangeTreeData = new vscode.EventEmitter<ProblemNode | undefined>();
-    readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
-
+export class ProblemTreeProvider implements vscode.TreeDataProvider<ProblemNode>, vscode.Disposable {
+    private changed = new vscode.EventEmitter<ProblemNode | undefined>();
+    readonly onDidChangeTreeData = this.changed.event;
     private entries: ProblemListEntry[] = [];
+    private groups = new Map<string, ProblemNode[]>();
+    private groupHistory = new Set<string>();
+    private nodes: ProblemNode[] = [];
     private keyword = '';
     private page = 1;
     private hasMore = false;
     private loading = false;
-    /** First page loaded at least once (auto-load on panel open). */
     private initialized = false;
     private lastError = '';
-    private initRetries = 0;
-    private retryTimer: ReturnType<typeof setTimeout> | undefined;
     private requestSeq = 0;
     private sessionStamp = '';
     private verdicts = new Map<string, SubmissionRecord>();
+    private sessionChanges: vscode.Disposable;
+    private disposed = false;
+
     constructor() {
-        accounts.onDidChange(session => {
+        this.sessionChanges = accounts.onDidChange(session => {
             if (session !== accounts.current) { return; }
             const stamp = [session?.root.toString(), session?.generation, session?.state].join('|');
             if (stamp !== this.sessionStamp) {
                 this.sessionStamp = stamp; this.requestSeq++; this.entries = []; this.page = 1; this.keyword = '';
                 this.loading = false; this.initialized = false; this.hasMore = false; this.lastError = ''; this.verdicts.clear();
+                this.rebuildIndex();
             }
             this.refresh();
         });
     }
     applyVerdict(record: SubmissionRecord): void {
-        const session = accounts.current;
-        if (record.sessionKey !== session?.key) { return; }
+        if (record.sessionKey !== accounts.current?.key) { return; }
         this.verdicts.set(`${record.contestId || ''}|${record.problemId}`, record);
         this.refresh();
     }
-    private actions(): ProblemNode[] {
-        const session = accounts.current;
-        const labels: { [key: string]: string } = { loading: '登录中…', ready: '已登录', expired: '需要重新登录', error: '连接失败', unconfigured: '未配置', untrusted: '工作区未信任' };
-        return [
-            new ProblemNode(`${session?.config?.backend || '账号'} · ${session?.username || ''} · ${labels[session?.state || 'unconfigured']}`, session?.message, undefined, 'action-account'),
-            ...(session?.state === 'ready' ? [new ProblemNode(formatLanguageLabel(), undefined, undefined, 'action-language'),
-                new ProblemNode('运行当前题目全部样例', undefined, undefined, 'action-tests'),
-                new ProblemNode('⬆️  提交当前题目', undefined, undefined, 'action-submit'),
-                new ProblemNode('查看提交历史', undefined, undefined, 'action-history'),
-                new ProblemNode('继续查询评测', undefined, undefined, 'action-resume'),
-                new ProblemNode('🌐  在浏览器打开当前题目', undefined, undefined, 'action-browser')] : []),
-        ];
-    }
-
-    refresh(): void {
-        this._onDidChangeTreeData.fire(undefined);
-    }
-
-    /** ↻ toolbar button: re-fetch page 1 of the current keyword. */
-    async reload(): Promise<void> {
-        this.page = 1;
-        await this.loadPage(false);
-    }
-
+    refresh(): void { if (!this.disposed) { this.changed.fire(undefined); } }
+    async reload(): Promise<void> { await this.loadPage(false); }
     async search(keyword: string): Promise<void> {
-        this.keyword = keyword;
-        this.page = 1;
-        this.entries = [];
+        this.keyword = keyword.trim(); this.entries = []; this.rebuildIndex();
         await this.loadPage(false);
     }
-
     async loadMore(): Promise<void> {
         if (this.loading || !this.hasMore) { return; }
-        this.page += 1;
         await this.loadPage(true);
     }
-
     private async loadPage(append: boolean): Promise<void> {
         const session = accounts.current;
         const server = session?.state === 'ready' ? session.server : undefined;
-        if (!server || typeof server.searchProblems !== 'function') {
-            this.refresh();
-            return;
-        }
-        this.loading = true;
+        if (this.disposed || !server?.searchProblems) { this.refresh(); return; }
+        const page = append ? this.page + 1 : 1;
         const seq = ++this.requestSeq;
-        this.refresh();
+        this.loading = true; this.refresh();
         try {
-            const result = await server.searchProblems!(this.keyword, this.page);
+            const result = await server.searchProblems(this.keyword, page);
             if (seq !== this.requestSeq || server !== accounts.current?.server) { return; }
-            this.entries = append ? this.entries.concat(result.problems) : result.problems;
-            this.hasMore = result.hasMore;
-            this.lastError = '';
-        } catch (err: any) {
+            // Advance pagination only after success; failed pages can be retried.
+            this.page = page;
+            const entries = append ? this.entries.concat(result.problems) : result.problems;
+            this.entries = Array.from(new Map(entries.map(entry => [`${entry.contestId ?? ''}|${entry.id}`, entry])).values());
+            this.hasMore = result.hasMore; this.lastError = '';
+            this.rebuildIndex();
+        } catch (error: any) {
             if (seq !== this.requestSeq || server !== accounts.current?.server) { return; }
-            if (isAuthenticationError(err) && accounts.current) { accounts.change(accounts.current, 'expired', '登录已过期，请重新登录后刷新题库'); return; }
-            this.lastError = String(err?.message ?? err);
-            vscode.window.showErrorMessage(`OJ-Assistant: 加载题库失败: ${this.lastError}`);
+            if (isAuthenticationError(error) && session) { accounts.change(session, 'expired', '登录已过期，请重新登录后刷新题库'); return; }
+            this.lastError = String(error?.message ?? error);
+            vscode.window.showErrorMessage(`OJ Assistant: 加载题库失败：${this.lastError}`);
         } finally {
-            if (seq === this.requestSeq) {
-                this.loading = false;
-                this.initialized = true;
-                this.refresh();
-            }
+            if (seq === this.requestSeq) { this.loading = false; this.initialized = true; this.refresh(); }
         }
     }
-
-    getChildren(element?: ProblemNode): ProblemNode[] {
-        if (element?.kind === 'group' && element.groupId !== undefined) {
-            return this.getChildrenForGroup(element.groupId);
-        }
-        const session = accounts.current;
-        if (!session || session.state !== 'ready' || !session.server) {
-            // Activation reads the config asynchronously - retry until the
-            // backend instance exists, then the first page loads by itself.
-            this.scheduleInitRetry();
-            return [...this.actions(), new ProblemNode('初始化账号工作区 / 登录平台', undefined, undefined, 'action-init'),
-                new ProblemNode('免登录请使用下方“链接刷题”', undefined, undefined, 'hint')];
-        }
-        const server = session.server;
-        if (typeof server.searchProblems !== 'function') {
-            const backend = session.config?.backend ?? '?';
-            return [...this.actions(), new ProblemNode(`平台 ${backend} 暂不支持在线搜题，请手动按命名规则新建题目文件`, undefined, undefined, 'hint')];
-        }
-        // Auto-load the first page as soon as the panel is opened.
-        if (!this.initialized) {
-            if (!this.loading) { void this.loadPage(false); }
-            return [...this.actions(), new ProblemNode('正在加载题库...', undefined, undefined, 'loading')];
-        }
-        if (this.loading && this.entries.length === 0) {
-            return [...this.actions(), new ProblemNode('加载中...', undefined, undefined, 'loading')];
-        }
-        if (this.entries.length === 0) {
-            const hint = this.lastError
-                ? `加载失败：${this.lastError}（点 ↻ 重试）`
-                : this.keyword
-                    ? `没有找到与 "${this.keyword}" 匹配的题目`
-                    : '暂无题目，点 ↻ 重试';
-            // Quick actions stay visible even here - the browser button is
-            // exactly the escape hatch needed when loading fails.
-            return [
-                ...this.actions(),
-                new ProblemNode(hint, undefined, undefined, 'hint'),
-            ];
-        }
-        const nodes: ProblemNode[] = [
-            // Pinned quick actions (no command arguments - see getTreeItem).
-            ...this.actions(),
-        ];
-
-        const grouped = this.entries.length > 0 && this.entries.every(e => e.contestId !== undefined);
-        if (grouped) {
-            // One folder per assignment: name + deadline/countdown + 补交 badge
-            // live on the folder; problem rows stay clean.
-            const groups = new Map<string, ProblemListEntry[]>();
-            for (const e of this.entries) {
-                const key = String(e.contestId);
-                if (!groups.has(key)) { groups.set(key, []); }
-                groups.get(key)!.push(e);
+    /** Build groups once per data response, not once per expanded assignment. */
+    private rebuildIndex(): void {
+        this.groups.clear(); this.groupHistory.clear(); this.nodes = [];
+        if (this.entries.length && this.entries.every(entry => entry.contestId !== undefined)) {
+            const grouped = new Map<string, ProblemListEntry[]>();
+            for (const entry of this.entries) {
+                const id = String(entry.contestId);
+                const group = grouped.get(id) || [];
+                if (!grouped.has(id)) { grouped.set(id, group); }
+                group.push(entry);
+                if (entry.history) { this.groupHistory.add(id); }
             }
-            for (const [assignID, list] of groups) {
-                const meta = list[0];
-                const label = formatGroupLabel(meta, list.length);
-                nodes.push(new ProblemNode(label, undefined, undefined, 'group', assignID));
+            for (const [id, entries] of grouped) {
+                this.nodes.push(new ProblemNode(formatGroupLabel(entries[0], entries.length), undefined, undefined, 'group', id));
+                this.groups.set(id, entries.map(entry => new ProblemNode(`${entry.id}  ${entry.title}`, describeEntry(entry), entry)));
             }
         } else {
-            nodes.push(...this.entries.map(e =>
-                new ProblemNode(formatProblemLabel(e), e.difficulty, e)));
+            this.nodes = this.entries.map(entry => new ProblemNode(formatProblemLabel(entry), entry.difficulty, entry));
         }
-        if (this.hasMore) {
-            nodes.push(new ProblemNode('⬇ 加载更多...', undefined, undefined, 'more'));
+    }
+    getChildren(element?: ProblemNode): ProblemNode[] {
+        if (element) { return element.kind === 'group' ? this.getChildrenForGroup(element.groupId!) : []; }
+        const session = accounts.current;
+        if (!session || session.state === 'unconfigured') { return []; }
+        if (session.state !== 'ready' || !session.server) {
+            const labels = { loading: '账号连接中…', expired: '需要重新登录', error: '账号连接失败，点击重试', untrusted: '请先信任工作区' };
+            return [new ProblemNode(labels[session.state as keyof typeof labels] || '账号尚未就绪', session.message, undefined, 'status')];
         }
-        return nodes;
+        if (!session.server.searchProblems) {
+            return [new ProblemNode('此平台暂不支持在线题库，请按命名规则打开代码文件', undefined, undefined, 'hint')];
+        }
+        if (!this.initialized && !this.loading) { void this.loadPage(false); }
+        if (this.loading && !this.entries.length) { return [new ProblemNode('正在加载题库…', undefined, undefined, 'loading')]; }
+        if (!this.entries.length) {
+            const hint = this.lastError ? `加载失败：${this.lastError}（刷新重试）` : this.keyword ? `没有找到“${this.keyword}”` : '暂无题目';
+            return [new ProblemNode(hint, undefined, undefined, 'hint')];
+        }
+        if (this.loading) { return [...this.nodes, new ProblemNode('正在加载…', undefined, undefined, 'loading')]; }
+        return this.hasMore ? [...this.nodes, new ProblemNode('加载更多', undefined, undefined, 'more')] : this.nodes;
     }
-
-    /** Children of an assignment folder: its problems (clean labels). */
-    getChildrenForGroup(groupId: string): ProblemNode[] {
-        return this.entries
-            .filter(e => String(e.contestId) === groupId)
-            .map(e => new ProblemNode(`${e.id}  ${e.title}`, describeEntry(e), e));
-    }
-
-    private scheduleInitRetry(): void {
-        if (this.initRetries >= 15 || this.retryTimer !== undefined) { return; }
-        this.initRetries += 1;
-        this.retryTimer = setTimeout(() => {
-            this.retryTimer = undefined;
-            this.refresh();
-        }, 800);
-    }
-
+    getChildrenForGroup(groupId: string): ProblemNode[] { return this.groups.get(groupId) || []; }
     getTreeItem(node: ProblemNode): vscode.TreeItem {
-        const item = new vscode.TreeItem(
-            node.label,
-            node.kind === 'group'
-                ? vscode.TreeItemCollapsibleState.Collapsed
-                : vscode.TreeItemCollapsibleState.None);
+        const item = new vscode.TreeItem(node.label, node.kind === 'group' ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
         if (node.kind === 'group') {
             item.id = 'g:' + node.groupId;
-            item.iconPath = new vscode.ThemeIcon(node.groupId && this.entries.some(e => String(e.contestId) === node.groupId && e.history) ? 'history' : 'folder');
+            item.iconPath = new vscode.ThemeIcon(this.groupHistory.has(node.groupId!) ? 'history' : 'folder');
             item.contextValue = 'assignmentGroup';
-            return item;
-        }
-        if (node.entry) {
+        } else if (node.entry) {
             const recent = this.verdicts.get(`${node.entry.contestId || ''}|${node.entry.id}`);
-            // MUST be unique across the whole tree: every assignment has a
-            // "problem 1", and VS Code aliases tree nodes by id - a bare
-            // `p:1` made clicking 3897's #1 open 3885's #1 instead.
             item.id = `p:${node.entry.contestId ?? '-'}:${node.entry.id}`;
             item.tooltip = `${node.entry.id} - ${node.entry.title}`;
             item.description = describeEntry(node.entry);
             if (recent?.verdict) { item.description = `${recent.verdict.result === 'Accepted' ? '✓ 已AC' : recent.verdict.result} · ${item.description || ''}`; }
-            // NOTE: intentionally NO arguments - VS Code routes commands with
-            // arguments through CommandsConverter, whose per-item cache is
-            // wiped on every tree refresh, breaking all clicks. The handler
-            // reads TreeView.selection instead.
-            item.command = { command: 'ojassist.openProblem', title: 'Open problem' };
+            item.command = { command: 'ojassist.openProblem', title: '打开题目' };
+            item.contextValue = 'accountProblem';
             item.iconPath = new vscode.ThemeIcon('file-code');
-        } else if (['action-account', 'action-tests', 'action-history', 'action-resume'].includes(node.kind || '')) {
-            const commands: any = { 'action-account': 'ojassist.accountStatus', 'action-tests': 'ojassist.runAccountSamples', 'action-history': 'ojassist.submissionHistory', 'action-resume': 'ojassist.resumeJudgement' };
-            item.command = { command: commands[node.kind!], title: node.label };
-            item.iconPath = new vscode.ThemeIcon(node.kind === 'action-account' ? 'account' : node.kind === 'action-tests' ? 'play' : 'history');
-            if (node.kind === 'action-account') { item.tooltip = accounts.current?.message || node.label; }
-        } else if (node.kind === 'action-init') {
-            item.command = { command: 'ojassist.initWorkspace', title: '初始化账号工作区' };
+        } else if (node.kind === 'status') {
+            item.command = { command: 'ojassist.accountStatus', title: '账号状态' };
+            item.tooltip = accounts.current?.message || node.label;
             item.iconPath = new vscode.ThemeIcon('account');
-        } else if (node.kind === 'action-language') {
-            item.command = { command: 'ojassist.pickLanguage', title: 'Choose language' };
-            item.iconPath = new vscode.ThemeIcon('symbol-enum');
-        } else if (node.kind === 'action-submit') {
-            item.command = { command: 'ojassist.quickSubmit', title: 'Submit current problem' };
-            item.iconPath = new vscode.ThemeIcon('cloud-upload');
-            item.description = 'OJ-Assist: Submit';
-        } else if (node.kind === 'action-browser') {
-            item.command = { command: 'ojassist.openProblemInBrowser', title: 'Open in browser' };
-            item.iconPath = new vscode.ThemeIcon('globe');
-            item.description = 'fallback';
         } else if (node.kind === 'more') {
-            item.command = { command: 'ojassist.loadMoreProblems', title: 'Load more' };
+            item.command = { command: 'ojassist.loadMoreProblems', title: '加载更多' };
             item.iconPath = new vscode.ThemeIcon('chevron-down');
-        } else {
-            item.description = undefined;
-            item.iconPath = new vscode.ThemeIcon('info');
-        }
+        } else { item.iconPath = new vscode.ThemeIcon(node.kind === 'loading' ? 'loading' : 'info'); }
         return item;
+    }
+    dispose(): void {
+        this.disposed = true; this.requestSeq++; this.sessionChanges.dispose();
+        this.entries = []; this.groups.clear(); this.nodes = []; this.verdicts.clear(); this.changed.dispose();
     }
 }
 

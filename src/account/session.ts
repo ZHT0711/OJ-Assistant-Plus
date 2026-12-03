@@ -6,7 +6,7 @@ import { OJ, OJAssistConfig } from '../model';
 import { CredentialVault, safeMessage } from './credentials';
 import { getPreferredLanguage, LanguageChoice, resolvePreferred, setPreferredLanguage } from '../utils/languageState';
 import { bounded } from './submissions';
-import { nearestAccountRoot } from './roots';
+import { AccountRootResolver } from './roots';
 import { ACCOUNT_LIBRARY_KEY, SavedAccountLibrary } from './library';
 
 export interface AccountSession {
@@ -23,6 +23,7 @@ export interface AccountSession {
 }
 class AccountManager {
     private sessions = new Map<string, AccountSession>();
+    private rootResolver = new AccountRootResolver();
     private changed = new vscode.EventEmitter<AccountSession | undefined>();
     readonly onDidChange = this.changed.event;
     private context!: vscode.ExtensionContext;
@@ -51,7 +52,9 @@ class AccountManager {
         }
         return Array.from(roots.values());
     }
+    invalidateRoots(): void { this.rootResolver.invalidate(); }
     async discover(): Promise<void> {
+        this.invalidateRoots();
         const configs = await vscode.workspace.findFiles('**/.ojassistconfig.json', '**/{node_modules,.git,.oj-assistant}/**');
         for (const config of configs) { this.get(vscode.Uri.joinPath(config, '..')); }
         await Promise.all(this.roots.filter(root => this.get(root).generation === 0).map(root => this.load(root)));
@@ -67,6 +70,7 @@ class AccountManager {
         return session;
     }
     remove(root: vscode.Uri): void {
+        this.invalidateRoots();
         const session = this.sessions.get(root.toString());
         if (session) { session.generation++; session.server = undefined; session.state = 'unconfigured'; }
         this.sessions.delete(root.toString());
@@ -82,10 +86,11 @@ class AccountManager {
         const folder = vscode.workspace.getWorkspaceFolder(uri);
         if (!folder) { return undefined; }
         const root = uri.scheme === 'file'
-            ? vscode.Uri.file(nearestAccountRoot(uri.fsPath, folder.uri.fsPath)) : folder.uri;
+            ? vscode.Uri.file(this.rootResolver.resolve(uri.fsPath, folder.uri.fsPath)) : folder.uri;
         return this.get(root);
     }
     select(root: vscode.Uri): void {
+        if (this.selectedRoot?.toString() === root.toString()) { return; }
         this.selectedRoot = root;
         const session = this.get(root);
         setPreferredLanguage(resolvePreferred(session.config?.preferredLanguage, session.server?.listLanguages?.()));
@@ -96,6 +101,7 @@ class AccountManager {
         this.changed.fire(session);
     }
     async load(root: vscode.Uri): Promise<AccountSession> {
+        this.invalidateRoots();
         const session = this.get(root);
         const generation = ++session.generation;
         session.server = undefined;
@@ -107,7 +113,7 @@ class AccountManager {
             // Accept readable aliases but keep one canonical id in memory, so
             // capabilities (URLs, file layout, login) never diverge per alias.
             const adapter = adapterFor(raw.backend);
-            if (!backends[raw.backend] && !adapter) { throw new Error('未知账号平台：' + raw.backend); }
+            if (!(raw.backend in backends) && !adapter) { throw new Error('未知账号平台：' + raw.backend); }
             const config = adapter && adapter.id !== raw.backend ? { ...raw, backend: adapter.id } : raw;
             session.config = config;
             const credentials = config.credentials || {};
@@ -141,9 +147,9 @@ class AccountManager {
             session.username = username;
             session.savedAccountId = savedAccountId;
             session.key = createHash('sha256').update(JSON.stringify([root.toString(), raw.backend, config.baseUrl || '', session.username])).digest('hex');
+            if (this.current === session) { setPreferredLanguage(resolvePreferred(config.preferredLanguage, server.listLanguages?.())); }
             this.change(session, 'ready', saveWarning);
             if (saveWarning) { void vscode.window.showWarningMessage(saveWarning); }
-            if (this.current === session) { setPreferredLanguage(resolvePreferred(config.preferredLanguage, server.listLanguages?.())); }
         } catch (error) {
             if (generation !== session.generation) { return session; }
             const missing = error.code === 'ENOENT';

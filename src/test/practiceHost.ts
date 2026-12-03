@@ -2,10 +2,18 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { parseManual } from '../practice/problem';
+import { createHash } from 'crypto';
+import type { PracticeProblem, Sample } from '../practice/problem';
 import { problemDir, saveProblem } from '../practice/store';
 import { readProblemLanguage, saveProblemLanguage } from '../practice/solutions';
-import { CaseResult } from '../practice/runner';
+import type { CaseResult } from '../practice/runner';
+
+// Keep host fixtures dependency-free so the same tests can run beside an
+// extracted VSIX without borrowing node_modules from the source checkout.
+function fixture(url: string, title: string, samples: Sample[]): PracticeProblem {
+    return { version: 1, key: createHash('sha256').update(url).digest('hex').slice(0, 20), url, submitUrl: url,
+        title, group: 'Host fixtures', platform: 'generic', statement: '<p>Sum two integers.</p>', samples };
+}
 
 /** Run in an isolated VS Code Extension Development Host, with no account config. */
 export async function run(): Promise<void> {
@@ -19,7 +27,7 @@ export async function run(): Promise<void> {
     const root = vscode.workspace.workspaceFolders![0].uri.fsPath;
     const settings = vscode.workspace.getConfiguration('ojassist.practice', vscode.Uri.file(root));
     await settings.update('language', 'cpp', vscode.ConfigurationTarget.WorkspaceFolder);
-    const p = parseManual({ url: 'https://example.com/problem/host-smoke', name: 'Host integration A+B', tests: [{ input: '1 2\n', output: '3\n' }] });
+    const p = fixture('https://example.com/problem/host-smoke', 'Host integration A+B', [{ input: '1 2\n', output: '3\n' }]);
     await saveProblem(root, p, true);
     await saveProblemLanguage(root, p.key, 'cpp');
     const panels: vscode.WebviewPanel[] = [];
@@ -70,7 +78,7 @@ export async function run(): Promise<void> {
     assert.ok(vscode.window.activeTextEditor?.document.getText().includes('print(a+b)'), 'Python solution survives roundtrip');
     const checks = await vscode.commands.executeCommand<Array<{ available: boolean }>>('ojassist.checkPracticeTools', 'py');
     assert.ok(checks?.every(c => c.available), 'tool check command uses selected language');
-    const second = parseManual({ url: 'https://example.com/problem/second-host-smoke', name: 'Second integration problem', tests: [{ input: '4 5\n', output: '9\n' }] });
+    const second = fixture('https://example.com/problem/second-host-smoke', 'Second integration problem', [{ input: '4 5\n', output: '9\n' }]);
     await saveProblem(root, second, true);
     await saveProblemLanguage(root, second.key, 'c');
     const oldEpoch = Number(/const epoch=(\d+)/.exec(panels[0].webview.html)![1]);

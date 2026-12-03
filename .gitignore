@@ -10,7 +10,6 @@ yarn-error.log
 out/
 dist/
 .yarn-mirror/
-smoke-test.js
-test-weblogin.js
+out-tools/
 p3885.html
 out-tmp*/

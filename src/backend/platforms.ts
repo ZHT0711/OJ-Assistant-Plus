@@ -1,5 +1,4 @@
 import * as path from 'path';
-import axios from 'axios';
 import type { ProblemInfo } from '../model/Problem';
 import type { ProblemListEntry } from '../model/OJ';
 
@@ -89,6 +88,7 @@ export const platformAdapters: PlatformAdapter[] = [
             domainSuffix: 'leetcode.cn',
             cookieCheck: cookie('LEETCODE_SESSION'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.post('https://leetcode.cn/graphql/noj-go',
                     { query: 'query userStatus { userStatus { isSignedIn username } }' },
                     {
@@ -120,6 +120,7 @@ export const platformAdapters: PlatformAdapter[] = [
             // Session cookie exists before logging in, so always probe.
             cookieCheck: cookie('f_onlinejudge_session'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.get('https://oj.neu.edu.cn/problems/data?page=1&per_page=1', {
                     headers: { 'User-Agent': browserUA, 'Cookie': cookieHeader },
                     timeout: 20000,
@@ -144,6 +145,7 @@ export const platformAdapters: PlatformAdapter[] = [
             // JSESSIONID is issued before logging in, so always probe.
             cookieCheck: cookie('JSESSIONID'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.get('http://neucsecg.neu.edu.cn/assignment/', {
                     headers: { 'User-Agent': browserUA, 'Accept': 'text/html', 'Cookie': cookieHeader },
                     timeout: 20000,
@@ -172,6 +174,7 @@ export const platformAdapters: PlatformAdapter[] = [
             // longer contains the legacy login form before saving it.
             cookieCheck: cookie('JSESSIONID'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.get('http://acm.hnu.edu.cn/online/?action=form&type=submitproblem', {
                     headers: { 'User-Agent': browserUA, 'Cookie': cookieHeader, 'Accept': 'text/html' },
                     timeout: 20000,
@@ -195,6 +198,7 @@ export const platformAdapters: PlatformAdapter[] = [
             domainSuffix: 'cg.hnu.edu.cn',
             cookieCheck: cookie('JSESSIONID'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.get('https://cg.hnu.edu.cn/assignment/', {
                     headers: { 'User-Agent': browserUA, 'Cookie': cookieHeader, 'Accept': 'text/html' },
                     timeout: 20000,
@@ -218,6 +222,7 @@ export const platformAdapters: PlatformAdapter[] = [
             // PHPSESSID exists before logging in too -> verify server-side.
             cookieCheck: cookie('PHPSESSID'),
             probe: async cookieHeader => {
+                const axios = (await import('axios')).default;
                 const response = await axios.get('http://acm.hdu.edu.cn/', {
                     headers: { 'User-Agent': browserUA, 'Cookie': cookieHeader },
                     timeout: 20000,

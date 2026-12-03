@@ -1,37 +1,41 @@
-import { FJUTACMOJ } from './fjutacm/FJUTACMOJ';
-import { CodeforcesOJ } from './codeforces/CodeforcesOJ';
-import { NEUOJ } from './neuoj/NEUOJ';
-import { CSECG } from './csecg/CSECG';
-import { LuoguOJ } from './luogu/LuoguOJ';
-import { LeetCodeOJ } from './leetcode/LeetCodeOJ';
-import { HNUACMOJ } from './hnuacm/HNUACMOJ';
-import { HDOJ } from './hdoj/HDOJ';
-import { HNUCG } from './hnucg/HNUCG';
+import type { OJ } from '../model/OJ';
 import { platformAdapters } from './platforms';
 
-/** Canonical id -> implementation. Aliases are registered below. */
-const implementations: { [key: string]: any } = {
-	'fjutacm': FJUTACMOJ,
-	'codeforces': CodeforcesOJ,
-	'neuoj': NEUOJ,
-	'csecg': CSECG,
-	'luogu': LuoguOJ,
-	'leetcode': LeetCodeOJ,
-	'hnuacm': HNUACMOJ,
-	'hnucg': HNUCG,
-	'hdoj': HDOJ,
+type BackendConstructor = new (config: any) => OJ;
+
+// Keep the synchronous registry API for the Emacs bridge and fixture backends,
+// but do not evaluate nine platform implementations when the extension loads.
+const loaders: { [key: string]: () => BackendConstructor } = {
+    fjutacm: () => require('./fjutacm/FJUTACMOJ').FJUTACMOJ,
+    codeforces: () => require('./codeforces/CodeforcesOJ').CodeforcesOJ,
+    neuoj: () => require('./neuoj/NEUOJ').NEUOJ,
+    csecg: () => require('./csecg/CSECG').CSECG,
+    luogu: () => require('./luogu/LuoguOJ').LuoguOJ,
+    leetcode: () => require('./leetcode/LeetCodeOJ').LeetCodeOJ,
+    hnuacm: () => require('./hnuacm/HNUACMOJ').HNUACMOJ,
+    hnucg: () => require('./hnucg/HNUCG').HNUCG,
+    hdoj: () => require('./hdoj/HDOJ').HDOJ,
 };
 
-/**
- * Platform registry used by the config loader and the problem tree.
- * Tests may register extra implementations (e.g. a fixture backend).
- */
-export const backends: { [key: string]: any } = {};
+export const backends: { [key: string]: BackendConstructor } = {};
 for (const adapter of platformAdapters) {
-	const implementation = implementations[adapter.id];
-	if (!implementation) { continue; }
-	backends[adapter.id] = implementation;
-	for (const alias of adapter.aliases) { backends[alias] = implementation; }
+    const load = loaders[adapter.id];
+    if (!load) { continue; }
+    let implementation: BackendConstructor | undefined;
+    Object.defineProperty(backends, adapter.id, {
+        enumerable: true,
+        configurable: true,
+        get: () => implementation || (implementation = load()),
+        set: value => { implementation = value; },
+    });
+    for (const alias of adapter.aliases) {
+        Object.defineProperty(backends, alias, {
+            enumerable: true,
+            configurable: true,
+            get: () => backends[adapter.id],
+            set: value => { backends[adapter.id] = value; },
+        });
+    }
 }
 
 export { adapterFor, platformAdapters } from './platforms';

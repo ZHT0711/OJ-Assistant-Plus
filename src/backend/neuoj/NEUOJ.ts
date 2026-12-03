@@ -12,7 +12,7 @@ import {
     OJ, User, Configuration, SimpleUserPasswordCredential,
     SourceFile, ProblemSubmit, Problem, ProblemInfo, ProblemListEntry, ProblemListPage
 } from '../../model';
-import { markdownToHtml } from '../../utils';
+import { markdownToHtml } from '../../utils/markdown';
 
 axiosCookieJarSupport(axios);
 

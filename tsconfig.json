@@ -1,21 +1,24 @@
 {
 	"compilerOptions": {
 		"module": "commonjs",
-		"target": "es6",
+		"target": "es2018",
 		"outDir": "out",
 		"lib": [
 			"es6",
 			"es2020",
+			"esnext.disposable",
 			"dom"
 		],
 		"sourceMap": true,
 		"rootDir": "src",
-		"strict": true   /* enable all strict type-checking options */
+		"strict": true,  /* enable all strict type-checking options */
+		"useUnknownInCatchVariables": false /* preserve TS 4.1 catch semantics */
 		/* Additional Checks */
 		// "noImplicitReturns": true, /* Report error when not all code paths in function return a value. */
 		// "noFallthroughCasesInSwitch": true, /* Report errors for fallthrough cases in switch statement. */
 		// "noUnusedParameters": true,  /* Report errors on unused parameters. */
 	},
+	"include": ["src/**/*.ts"],
 	"exclude": [
 		"node_modules",
 		".vscode-test"

@@ -1,6 +1,7 @@
 .vscode/**
 .vscode-test/**
 out/**
+out-tools/**
 src/**
 build/**
 node_modules/**
@@ -8,9 +9,7 @@ node_modules/**
 .yarnrc
 yarn.lock
 vsc-extension-quickstart.md
-test-weblogin.js
-smoke-test.js
-**/tsconfig.json
+**/tsconfig*.json
 **/.eslintrc.json
 **/*.map
 **/*.ts
@@ -18,6 +17,7 @@ smoke-test.js
 # 以下内容不进入发布包
 docs/**
 scripts/**
+emacs/test/**
 .github/**
 baidu.jar
 *.vsix

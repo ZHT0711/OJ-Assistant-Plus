@@ -1,15 +1,18 @@
 import * as vscode from 'vscode';
 import { promises as fs } from 'fs';
 import * as path from 'path';
-import { randomBytes } from 'crypto';
-import { collectionTargets, fetchProblem } from './importer';
-import { escapeHtml as e, identify, normalizeUrl, parseManual, PracticeProblem, problemKey, sanitizeHtml } from './problem';
-import { renderLatex } from '../utils/markdown';
-import { isPracticeSource, listProblems, problemDir, readPractice, removeProblem, saveProblem } from './store';
-import { CaseResult, checkTools, runSamples } from './runner';
+import { identify, normalizeUrl, parseManual, PracticeProblem, problemKey } from './problem';
+import { isPracticeSource, listProblems, loadListedProblem, problemDir, readPractice, removeProblem, saveProblem } from './store';
+import { checkTools } from './runner';
 import { runOptions } from './settings';
 import { languageById, languageForSource, languages, PracticeLanguageId, tools } from './languages';
 import { ensureSolution, readProblemLanguage, saveProblemLanguage } from './solutions';
+import { PracticeItem as Item, PracticeTree } from './tree';
+import { StatementBinding, statementHtml } from './statement';
+import { TestEditBarrier } from '../webview/testEditor';
+import { runLocalTests } from '../testing/local';
+import { sameSamples, validSamples } from '../testing/samples';
+import { mapConcurrent } from '../utils/async';
 
 export function practiceForUri(uri: vscode.Uri): PracticeProblem | undefined {
     const root = vscode.workspace.getWorkspaceFolder(uri);
@@ -29,69 +32,18 @@ export async function submitPractice(uri: vscode.Uri): Promise<void> {
     vscode.window.showInformationMessage('代码已复制；请在打开的题目提交页粘贴，并选择对应语言。');
 }
 
-type Item = { group: string } | { problem: PracticeProblem; root: string } | { action: string; label: string };
-class PracticeTree implements vscode.TreeDataProvider<Item> {
-    private changed = new vscode.EventEmitter<Item | undefined>();
-    readonly onDidChangeTreeData = this.changed.event;
-    private entries: Array<{ problem: PracticeProblem; root: string }> = [];
-    private filter = '';
-    private refreshSeq = 0;
-    async refresh(): Promise<void> {
-        const seq = ++this.refreshSeq;
-        const entries: Array<{ problem: PracticeProblem; root: string }> = [];
-        for (const folder of vscode.workspace.workspaceFolders || []) {
-            entries.push(...(await listProblems(folder.uri.fsPath)).map(problem => ({ problem, root: folder.uri.fsPath })));
-        }
-        if (seq !== this.refreshSeq) { return; }
-        this.entries = entries;
-        this.changed.fire(undefined);
-    }
-    search(filter: string): void { this.filter = filter.toLowerCase(); this.changed.fire(undefined); }
-    getChildren(item?: Item): Item[] {
-        const entries = this.entries.filter(x => (x.problem.title + x.problem.platform + x.problem.url).toLowerCase().includes(this.filter));
-        if (item && 'group' in item) { return entries.filter(x => x.problem.group === item.group); }
-        if (item) { return []; }
-        return [
-            { action: 'ojassist.pickPracticeLanguage', label: '默认语言：' + defaultLanguage().label + '（点击切换）' },
-            { action: 'ojassist.importLink', label: '粘贴题目 / 比赛链接' },
-            { action: 'ojassist.importPracticeJson', label: '手动导入 / Competitive Companion JSON' },
-            ...Array.from(new Set(entries.map(x => x.problem.group))).map(group => ({ group })),
-        ];
-    }
-    getTreeItem(item: Item): vscode.TreeItem {
-        if ('group' in item) {
-            const row = new vscode.TreeItem(item.group, vscode.TreeItemCollapsibleState.Expanded);
-            row.iconPath = new vscode.ThemeIcon('folder'); return row;
-        }
-        if ('action' in item) {
-            const row = new vscode.TreeItem(item.label);
-            row.command = { command: item.action, title: item.label };
-            row.iconPath = new vscode.ThemeIcon(item.action === 'ojassist.pickPracticeLanguage' ? 'symbol-enum' : 'add'); return row;
-        }
-        const row = new vscode.TreeItem(item.problem.title);
-        row.id = item.root + ':' + item.problem.key;
-        row.description = item.problem.samples.length + ' 个测试';
-        row.tooltip = item.problem.url;
-        row.contextValue = 'practiceProblem';
-        row.iconPath = new vscode.ThemeIcon('file-code');
-        row.command = { command: 'ojassist.openPractice', title: '打开链接题目' };
-        return row;
-    }
-    dispose(): void { this.changed.dispose(); }
-}
-
 function defaultLanguage(root?: string) {
     const active = vscode.window.activeTextEditor?.document.uri;
     const scope = root ? vscode.Uri.file(root) : active || vscode.workspace.workspaceFolders?.[0]?.uri;
     return languageById(vscode.workspace.getConfiguration('ojassist.practice', scope).get('language', 'cpp')) || languages[0];
 }
 
-interface StatementBinding { source: vscode.Uri; root: string; key: string; language: PracticeLanguageId; epoch: number; }
-
 export function registerPractice(context: vscode.ExtensionContext): void {
     const tree = new PracticeTree();
     const view = vscode.window.createTreeView('ojassistant.practice', { treeDataProvider: tree });
-    const output = vscode.window.createOutputChannel('OJ Assistant · 样例测试');
+    let diagnostics: vscode.OutputChannel | undefined;
+    const output = () => diagnostics || (diagnostics = vscode.window.createOutputChannel('OJ Assistant · 导入与环境'));
+    const updateLanguage = () => { view.description = defaultLanguage().label; };
     let panel: vscode.WebviewPanel | undefined;
     let binding: StatementBinding | undefined;
     const bindings = new Map<number, StatementBinding>();
@@ -100,7 +52,8 @@ export function registerPractice(context: vscode.ExtensionContext): void {
     let committing = Promise.resolve();
     let messages = Promise.resolve();
     let importing = false;
-    const running = new Set<string>();
+    const edits = new TestEditBarrier(message => panel?.webview.postMessage(message) || Promise.resolve(false));
+    const settleEdits = async () => { if (panel && binding) { await edits.flush(binding.epoch); } await messages; };
     const rootForImport = async (): Promise<string | undefined> => {
         const folders = vscode.workspace.workspaceFolders || [];
         if (!folders.length) { vscode.window.showWarningMessage('请先打开一个刷题文件夹；链接模式无需初始化账号配置。'); return; }
@@ -136,20 +89,24 @@ export function registerPractice(context: vscode.ExtensionContext): void {
             if (!p) { throw new Error('题目缓存不存在，请重新导入'); }
             binding = { root, source, key: p.key, language, epoch };
             bindings.set(epoch, binding);
-            if (bindings.size > 32) { bindings.delete(bindings.keys().next().value); }
+            if (bindings.size > 32) {
+                const oldest = bindings.keys().next().value;
+                if (oldest !== undefined) { bindings.delete(oldest); }
+            }
             if (!panel) {
                 panel = vscode.window.createWebviewPanel('ojassist.practiceStatement', p.title, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, {
                     enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(context.extensionUri, 'assets', 'katex')],
                 });
-                panel.onDidDispose(() => { panel = undefined; binding = undefined; bindings.clear(); openSeq++; }, undefined, context.subscriptions);
+                panel.onDidDispose(() => { edits.dispose(); panel = undefined; binding = undefined; bindings.clear(); openSeq++; }, undefined, context.subscriptions);
                 panel.webview.onDidReceiveMessage(msg => {
-                    const captured = bindings.get(msg.epoch);
+                    if (edits.receive(msg)) { return; }
+                    const captured = bindings.get(msg?.epoch);
                     if (!captured) { return; }
                     messages = messages.then(() => handleMessage(msg, captured)).catch(err => { vscode.window.showErrorMessage('OJ Assistant: ' + err.message); });
                 }, undefined, context.subscriptions);
             }
             panel.title = p.title + ' · ' + languageById(language)!.label;
-            panel.webview.html = statementHtml(p, panel, context, binding);
+            panel.webview.html = statementHtml(p, panel.webview, context.extensionUri, binding);
             panel.reveal(vscode.ViewColumn.Beside, true);
         });
         await committing;
@@ -158,25 +115,34 @@ export function registerPractice(context: vscode.ExtensionContext): void {
         const { source, root } = captured;
         // An old page may finish saving its edits, but must never run/submit/switch the new page.
         if (captured !== binding && msg.command !== 'autosave') { return; }
+        if (captured.epoch !== openSeq && msg.command !== 'autosave') { return; }
         const p = readPractice(root, source.fsPath);
         if (!p) { return; }
         if (msg.command === 'submit') { await submitPractice(source); return; }
         if (msg.command === 'browser') { await vscode.env.openExternal(vscode.Uri.parse(normalizeUrl(p.url).toString())); return; }
         if (msg.command === 'check') { await checkEnvironment(source, captured.language); return; }
         if (!['save', 'autosave', 'run', 'add', 'language'].includes(msg.command)) { return; }
-        if (!Array.isArray(msg.samples) || msg.samples.length > 100 || msg.samples.some((s: any) => typeof s.input !== 'string' || typeof s.output !== 'string' || s.input.length + s.output.length > 2 * 1024 * 1024)) { throw new Error('测试数据格式无效或过大'); }
-        p.samples = msg.samples;
+        if (!validSamples(msg.samples)) { throw new Error('测试数据格式无效或过大'); }
+        if (captured !== binding && Array.from(bindings.values()).some(item => item.root === root && item.key === captured.key && item.epoch > captured.epoch)) { return; }
+        const changed = !sameSamples(p.samples, msg.samples);
+        p.samples = msg.samples.map((sample: any) => ({ input: sample.input, output: sample.output }));
         if (msg.command === 'add') {
             if (p.samples.length >= 100) { throw new Error('每题最多保存 100 个测试用例'); }
             p.samples.push({ input: '', output: '' });
         }
-        await saveProblem(root, p, true);
-        if (msg.command === 'autosave') { return; }
-        await tree.refresh();
-        if (captured !== binding) { return; }
+        if (changed || msg.command === 'add') { await saveProblem(root, p, true); }
+        if (msg.command === 'add') { tree.upsert(root, p); }
+        if (msg.command === 'autosave' || captured !== binding) { return; }
         if (msg.command === 'language') { await chooseLanguage(root, p, msg.language); }
-        else if (msg.command === 'add' && panel) { panel.webview.html = statementHtml(p, panel, context, captured); }
-        else if (msg.command === 'run') { void guard(() => run(source, p))(); }
+        else if (msg.command === 'add' && panel) {
+            binding = { ...captured, epoch: ++openSeq }; bindings.set(binding.epoch, binding);
+            if (bindings.size > 32) {
+                const oldest = bindings.keys().next().value;
+                if (oldest !== undefined) { bindings.delete(oldest); }
+            }
+            panel.webview.html = statementHtml(p, panel.webview, context.extensionUri, binding);
+        }
+        else if (msg.command === 'run') { void guard(() => runLocalTests(source, p.samples, p.title))(); }
         else { vscode.window.showInformationMessage('测试用例已保存'); }
     }
     async function chooseLanguage(root: string, problem?: PracticeProblem, supplied?: unknown): Promise<PracticeLanguageId | undefined> {
@@ -192,44 +158,21 @@ export function registerPractice(context: vscode.ExtensionContext): void {
             if (!picked) { return; }
             language = languageById(picked.id)!;
         }
-        await vscode.workspace.getConfiguration('ojassist.practice', vscode.Uri.file(root)).update('language', language.id, vscode.ConfigurationTarget.WorkspaceFolder);
-        await tree.refresh();
+        const settings = vscode.workspace.getConfiguration('ojassist.practice', vscode.Uri.file(root));
+        if (settings.get('language') !== language.id) { await settings.update('language', language.id, vscode.ConfigurationTarget.WorkspaceFolder); }
+        updateLanguage();
         if (problem) { await open({ root, problem }, language.id); }
         return language.id;
     }
     async function checkEnvironment(source: vscode.Uri, language: PracticeLanguageId) {
         if ((vscode.workspace as any).isTrusted === false) { throw new Error('请先信任此工作区，再检测编译 / 运行工具'); }
         const checks = await checkTools(language, runOptions(source));
-        output.clear(); output.show(true);
-        output.appendLine(languageById(language)!.label + ' · 编译 / 运行环境');
-        for (const check of checks) { output.appendLine(`${check.available ? '✓' : '✗'} ${check.command}\n${check.detail}\n`); }
+        const log = output(); log.clear(); log.show(true);
+        log.appendLine(languageById(language)!.label + ' · 编译 / 运行环境');
+        for (const check of checks) { log.appendLine(`${check.available ? '✓' : '✗'} ${check.command}\n${check.detail}\n`); }
         if (checks.every(c => c.available)) { vscode.window.showInformationMessage('当前语言的编译 / 运行环境可用'); }
         else { vscode.window.showWarningMessage('部分语言工具不可用，请查看输出面板中的安装或路径提示'); }
         return checks;
-    }
-    async function run(source: vscode.Uri, p: PracticeProblem): Promise<CaseResult[] | undefined> {
-        if ((vscode.workspace as any).isTrusted === false) { throw new Error('请先信任此工作区，再运行本地代码'); }
-        if (running.size) { vscode.window.showInformationMessage('已有样例测试正在运行，完成后可运行下一题；期间可以自由切题。'); return; }
-        if (!p.samples.length) { throw new Error('该题没有测试用例，请在题面中添加输入和预期输出'); }
-        running.add(source.fsPath);
-        try {
-            const doc = await vscode.workspace.openTextDocument(source);
-            if (!await doc.save()) { throw new Error('无法保存源代码'); }
-            output.clear(); output.show(true); output.appendLine(p.title + ' · ' + languageForSource(source.fsPath)!.label + '\n文件：' + source.fsPath + '\n正在编译 / 运行…');
-            return await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'OJ Assistant · 运行样例' }, async () => {
-                const results = await runSamples(source.fsPath, p.samples, runOptions(source));
-                results.forEach((r, i) => {
-                    const status = r.timedOut ? 'TLE' : r.overflow ? '输出超限' : r.code !== 0 ? `RE (${r.code})` : r.passed ? '通过' : 'WA';
-                    output.appendLine(`\n#${i + 1} ${status} · ${r.elapsed} ms\n输入:\n${p.samples[i].input}\n预期:\n${p.samples[i].output}\n实际:\n${r.stdout}`);
-                    if (r.stderr) { output.appendLine('标准错误:\n' + r.stderr); }
-                });
-                const passed = results.filter(r => r.passed).length;
-                output.appendLine(`\n${passed}/${results.length} 通过（忽略空白差异；本地样例结果不代表线上 AC）`);
-                vscode.window.showInformationMessage(`样例测试：${passed}/${results.length} 通过`);
-                return results;
-            });
-        } catch (err) { output.appendLine(err.message); throw err; }
-        finally { running.delete(source.fsPath); }
     }
     register('ojassist.importLink', async () => {
         if (importing) { vscode.window.showInformationMessage('正在导入，请稍候'); return; }
@@ -237,9 +180,11 @@ export function registerPractice(context: vscode.ExtensionContext): void {
         const raw = await vscode.window.showInputBox({ prompt: '粘贴单题或比赛链接（Codeforces / 洛谷 / AtCoder；其他站点尝试通用解析）', ignoreFocusOut: true });
         if (!raw) { return; }
         const target = identify(raw);
+        if (importing) { return; }
         importing = true;
         let first: PracticeProblem | undefined;
         try {
+            const { collectionTargets, fetchProblem } = await import(/* webpackChunkName: "practice-import" */ './importer');
             await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '导入链接题目', cancellable: true }, async (progress, token) => {
                 const targets = await collectionTargets(target);
                 const cached = new Map((await listProblems(root)).map(p => [p.key, p]));
@@ -253,19 +198,20 @@ export function registerPractice(context: vscode.ExtensionContext): void {
                         const p = await fetchProblem(targets[i]);
                         if (target.collection) { p.group = target.platform + ' · ' + (target.contest || target.id); }
                         if (await saveProblem(root, p)) { added++; } else { existing++; }
-                        if (!first) { first = p; }
+                        const stored = await loadListedProblem(root, p.key) || p;
+                        tree.upsert(root, stored);
+                        if (!first) { first = stored; }
                     } catch (err) { failed.push(targets[i].url + ': ' + err.message); }
                 }
-                await tree.refresh();
                 if (failed.length) {
-                    output.clear(); output.appendLine(failed.join('\n')); output.show(true);
+                    const log = output(); log.clear(); log.appendLine(failed.join('\n')); log.show(true);
                     const choice = await vscode.window.showWarningMessage(`已新增 ${added} 题，已有 ${existing} 题，失败 ${failed.length} 题。可手动导入补充。`, '手动导入', '打开网页');
                     if (choice === '手动导入') { await vscode.commands.executeCommand('ojassist.importPracticeJson'); }
                     if (choice === '打开网页') { await vscode.env.openExternal(vscode.Uri.parse(target.url)); }
                 } else { vscode.window.showInformationMessage(`已新增 ${added} 题，已有 ${existing} 题${token.isCancellationRequested ? '（已取消后续导入）' : ''}`); }
             });
         } finally { importing = false; }
-        if (first && !target.collection) { await open({ root, problem: first }); }
+        if (first && !target.collection) { await settleEdits(); await open({ root, problem: first }); }
     });
     register('ojassist.importPracticeJson', async () => {
         const root = await rootForImport(); if (!root) { return; }
@@ -281,18 +227,21 @@ export function registerPractice(context: vscode.ExtensionContext): void {
         const value = JSON.parse(await fs.readFile(files[0].fsPath, 'utf8'));
         const problems = (Array.isArray(value) ? value : [value]).map(parseManual);
         let added = 0;
-        for (const p of problems) { if (await saveProblem(root, p)) { added++; } }
-        await tree.refresh(); vscode.window.showInformationMessage(`已新增 ${added} 题，已有 ${problems.length - added} 题`);
-        if (problems.length === 1) { await open({ problem: problems[0], root }); }
+        for (const p of problems) {
+            if (await saveProblem(root, p)) { added++; }
+            tree.upsert(root, await loadListedProblem(root, p.key) || p);
+        }
+        vscode.window.showInformationMessage(`已新增 ${added} 题，已有 ${problems.length - added} 题`);
+        if (problems.length === 1) { await settleEdits(); await open({ problem: problems[0], root }); }
     });
-    register('ojassist.openPractice', async item => { const entry = selected(item); if (entry) { await messages; await open(entry); } });
+    register('ojassist.openPractice', async item => { const entry = selected(item); if (entry) { await settleEdits(); await open(entry); } });
     register('ojassist.pickPracticeLanguage', async (id?: unknown, item?: Item) => {
         const entry = selected(typeof id === 'object' ? id as Item : item);
         const active = vscode.window.activeTextEditor?.document.uri;
         const problem = entry?.problem || (active && practiceForUri(active));
         const root = entry?.root || (problem && active && vscode.workspace.getWorkspaceFolder(active)?.uri.fsPath) || await rootForImport();
         if (!root) { return; }
-        await messages;
+        await settleEdits();
         return chooseLanguage(root, problem, typeof id === 'string' ? id : undefined);
     });
     register('ojassist.checkPracticeTools', async (id?: unknown) => {
@@ -308,53 +257,52 @@ export function registerPractice(context: vscode.ExtensionContext): void {
     });
     register('ojassist.refreshPractice', () => tree.refresh());
     register('ojassist.searchPractice', async () => { const filter = await vscode.window.showInputBox({ prompt: '搜索本地链接题目（留空显示全部）' }); if (filter !== undefined) { tree.search(filter); } });
-    register('ojassist.runSamples', async () => {
-        await messages;
-        const source = vscode.window.activeTextEditor?.document.uri;
+    register('ojassist.runSamples', async (target?: vscode.Uri) => {
+        await settleEdits();
+        const source = target || vscode.window.activeTextEditor?.document.uri;
         const p = source && practiceForUri(source);
         if (!source || !p) { throw new Error('请先打开链接模式的 main 代码文件'); }
-        return run(source, p);
+        return runLocalTests(source, p.samples, p.title);
     });
     register('ojassist.removePractice', async item => {
         const entry = selected(item); if (!entry) { return; }
+        await settleEdits();
         await removeProblem(entry.root, entry.problem.key);
         const dir = problemDir(entry.root, entry.problem.key);
         if (binding && path.dirname(binding.source.fsPath) === dir) { panel?.dispose(); }
-        await tree.refresh(); vscode.window.showInformationMessage('已从列表移除，代码文件已保留；重新导入原链接可恢复。');
+        tree.remove(entry.root, entry.problem.key); vscode.window.showInformationMessage('已从列表移除，代码文件已保留；重新导入原链接可恢复。');
     });
-    context.subscriptions.push(view, tree, output, { dispose: () => panel?.dispose() },
-        vscode.workspace.onDidChangeWorkspaceFolders(() => { void guard(() => tree.refresh())(); }),
-        vscode.workspace.onDidChangeConfiguration(event => { if (event.affectsConfiguration('ojassist.practice.language')) { void guard(() => tree.refresh())(); } }),
+    const pendingFiles = new Map<string, { root: string; key: string }>();
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    const watcher = vscode.workspace.createFileSystemWatcher('**/.oj-assistant/practice/*/{problem.json,.removed}');
+    const scheduleRefresh = (uri: vscode.Uri) => {
+        const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+        const key = path.basename(path.dirname(uri.fsPath));
+        if (!root || !/^[a-f0-9]{20}$/.test(key)) { return; }
+        pendingFiles.set(root + '|' + key, { root, key });
+        if (refreshTimer) { clearTimeout(refreshTimer); }
+        refreshTimer = setTimeout(() => {
+            refreshTimer = undefined;
+            const files = Array.from(pendingFiles.values()); pendingFiles.clear();
+            void guard(async () => { await mapConcurrent(files, 8, file => tree.refreshProblem(file.root, file.key)); })();
+        }, 150);
+    };
+    context.subscriptions.push(view, tree, edits, watcher, watcher.onDidCreate(scheduleRefresh), watcher.onDidChange(scheduleRefresh), watcher.onDidDelete(scheduleRefresh),
+        { dispose: () => { if (refreshTimer) { clearTimeout(refreshTimer); } pendingFiles.clear(); diagnostics?.dispose(); panel?.dispose(); } },
+        view.onDidChangeVisibility(event => { if (event.visible && !tree.initialized) { void guard(() => tree.refresh())(); } }),
+        vscode.workspace.onDidChangeWorkspaceFolders(() => { if (tree.initialized || view.visible) { void guard(() => tree.refresh())(); } }),
+        vscode.workspace.onDidChangeConfiguration(event => { if (event.affectsConfiguration('ojassist.practice.language')) { updateLanguage(); } }),
         vscode.window.onDidChangeActiveTextEditor(editor => {
+            updateLanguage();
             if (!panel || !editor || showingSource || editor.document.uri.fsPath === binding?.source.fsPath) { return; }
             const source = editor.document.uri;
             const problem = practiceForUri(source);
             const language = languageForSource(source.fsPath);
             const root = vscode.workspace.getWorkspaceFolder(source)?.uri.fsPath;
-            if (root && problem && language) { void guard(() => open({ problem, root }, language.id))(); }
+            if (root && problem && language) {
+                void guard(async () => { await settleEdits(); if (vscode.window.activeTextEditor?.document.uri.toString() === source.toString()) { await open({ problem, root }, language.id); } })();
+            }
         }));
-    void guard(() => tree.refresh())();
-}
-
-function statementHtml(p: PracticeProblem, panel: vscode.WebviewPanel, context: vscode.ExtensionContext, binding: StatementBinding): string {
-    const nonce = randomBytes(18).toString('hex');
-    const web = panel.webview;
-    const katex = web.asWebviewUri(vscode.Uri.joinPath(context.extensionUri, 'assets', 'katex', 'katex.min.css'));
-    const samples = p.samples.map((s, i) => `<section class="sample"><h3>测试 ${i + 1}</h3><label>输入<textarea class="input" spellcheck="false">${e(s.input)}</textarea></label><label>预期输出<textarea class="output" spellcheck="false">${e(s.output)}</textarea></label></section>`).join('');
-    const options = languages.map(l => `<option value="${l.id}" ${l.id === binding.language ? 'selected' : ''}>${e(l.label)}</option>`).join('');
-    return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http:; style-src ${web.cspSource} 'unsafe-inline'; font-src ${web.cspSource}; script-src 'nonce-${nonce}';">
-    <link rel="stylesheet" href="${katex}"><style>
-    body{font-family:var(--vscode-font-family);line-height:1.7;padding:16px;max-width:1000px;margin:auto}h1{font-size:24px}a{color:var(--vscode-textLink-foreground)}img{max-width:100%}pre{overflow:auto;white-space:pre-wrap;background:var(--vscode-textCodeBlock-background);padding:12px}button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:0;padding:7px 12px;cursor:pointer;margin:4px}button:hover{background:var(--vscode-button-hoverBackground)}.toolbar{position:sticky;top:0;background:var(--vscode-editor-background);padding:8px 0;border-bottom:1px solid var(--vscode-panel-border)}.muted{opacity:.7;font-size:12px}textarea{display:block;box-sizing:border-box;width:100%;min-height:90px;resize:vertical;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);font-family:var(--vscode-editor-font-family);padding:8px}.sample{border-top:1px solid var(--vscode-panel-border);padding-bottom:12px}table{border-collapse:collapse}td,th{border:1px solid var(--vscode-panel-border);padding:5px 10px}
-    select{background:var(--vscode-dropdown-background);color:var(--vscode-dropdown-foreground);border:1px solid var(--vscode-dropdown-border);padding:5px;max-width:220px}
-    </style></head><body><div class="toolbar"><label>做题语言 <select id="language" aria-label="选择做题语言">${options}</select></label><button data-command="run">运行全部测试</button><button data-command="check">检查编译环境</button><button data-command="submit">复制代码并打开提交页</button><button data-command="browser">原题网页</button></div>
-    <p class="muted">链接刷题 · ${e(p.platform)} · ${e(languageById(binding.language)!.label)} · main.${binding.language} · 题面已缓存</p><h1>${e(p.title)}</h1>${renderLatex(sanitizeHtml(p.statement, p.url))}
-    <h2>样例与自定义测试</h2><p class="muted">可编辑输入和预期输出，编辑时自动保存；切换语言会保留代码与测试。对比忽略空白差异。执行有时间和输出限制，不限制内存。</p>${samples}<button data-command="add">添加测试</button><button data-command="save">保存测试</button>
-    <script nonce="${nonce}">
-    const vscode=acquireVsCodeApi();const epoch=${binding.epoch};
-    function send(command){const samples=Array.from(document.querySelectorAll('.sample')).map(s=>({input:s.querySelector('.input').value,output:s.querySelector('.output').value}));vscode.postMessage({command,samples,epoch,language:document.getElementById('language').value});}
-    document.querySelectorAll('button[data-command]').forEach(b=>b.addEventListener('click',()=>send(b.dataset.command)));
-    document.getElementById('language').addEventListener('change',()=>send('language'));
-    document.querySelectorAll('textarea').forEach(el=>el.addEventListener('input',()=>send('autosave')));
-    </script></body></html>`;
+    updateLanguage();
+    if (view.visible) { void guard(() => tree.refresh())(); }
 }

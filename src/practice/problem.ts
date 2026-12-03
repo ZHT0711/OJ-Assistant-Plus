@@ -1,4 +1,3 @@
-import * as cheerio from 'cheerio';
 import { createHash } from 'crypto';
 import { markdownToHtml } from '../utils/markdown';
 
@@ -64,6 +63,7 @@ export function identify(raw: string): Target {
 
 /** Keep statement markup inert, including persisted/manual statements. */
 export function sanitizeHtml(html: string, base: string): string {
+    const cheerio: typeof import('cheerio') = require('cheerio');
     const $ = cheerio.load(html, { decodeEntities: false });
     $('script,style,iframe,object,embed,form,input,button,textarea,select,link,meta,base,svg,math').remove();
     const allowed = new Set('html body div span p br pre code h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tr th td blockquote strong b em i u s sub sup hr a img section article dl dt dd'.split(' '));
@@ -100,6 +100,7 @@ export function problemKey(url: string): string {
 
 export function luoguData(raw: any): any {
     if (typeof raw !== 'string') { return raw?.data || raw?.currentData || raw; }
+    const cheerio: typeof import('cheerio') = require('cheerio');
     const $ = cheerio.load(raw);
     const context = $('script#lentille-context').html();
     if (context) { return luoguData(JSON.parse(context)); }
@@ -128,6 +129,7 @@ function preText($: any, el: any): string {
 }
 
 export function parseHtml(target: Target, html: string): PracticeProblem {
+    const cheerio: typeof import('cheerio') = require('cheerio');
     const $ = cheerio.load(html);
     let statement: string | null = null;
     let title = '';

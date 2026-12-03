@@ -6,11 +6,7 @@ import { safeMessage } from '../account/credentials';
 import { adapterFor } from '../backend';
 import { randomBytes } from 'crypto';
 
-/**
- * GUI wizard: pick a platform card in a webview and it writes
- * `.ojassistconfig.json` + `.vscode/settings.json` (CodeRunner feeds the
- * sibling .in file as stdin) into the current workspace folder.
- */
+/** GUI wizard for platform configuration and locally saved accounts. */
 
 interface PlatformCard {
     backend: string;
@@ -124,34 +120,11 @@ const CARDS: PlatformCard[] = [
     },
 ];
 
-const runnerSettings = {
-    'code-runner.runInTerminal': true,
-    'code-runner.saveFileBeforeRun': true,
-    'code-runner.ignoreSelection': true,
-    'code-runner.fileDirectoryAsCwd': true,
-    'code-runner.executorMap': {
-        c: 'node "$workspaceRoot/.vscode/oj-run.cjs" $fullFileName',
-        cpp: 'node "$workspaceRoot/.vscode/oj-run.cjs" $fullFileName',
-    },
-};
-
-/** Write .ojassistconfig.json + .vscode/settings.json into `folder`. */
+/** Initialize only our configuration; the built-in sample runner needs no Code Runner settings. */
 export async function writeWorkspaceFiles(folder: vscode.Uri, card: PlatformCard, credentials?: any, original?: string): Promise<void> {
     const configUri = vscode.Uri.joinPath(folder, '.ojassistconfig.json');
     if (credentials) { await accounts.vault.save(configUri.fsPath, card.config, credentials, original); }
     else { await fs.writeFile(configUri.fsPath, JSON.stringify(card.config, null, 2) + '\n', 'utf8'); }
-
-    const vscodeDir = vscode.Uri.joinPath(folder, '.vscode');
-    const settingsUri = vscode.Uri.joinPath(vscodeDir, 'settings.json');
-    try {
-        await fs.stat(settingsUri.fsPath);
-        // Never clobber an existing settings.json - only the fresh template
-        // carries the stdin runner, and the user may have their own tweaks.
-    } catch {
-        await fs.mkdir(vscodeDir.fsPath, { recursive: true });
-        await fs.copyFile(path.join(__dirname, '..', 'assets', 'runner.cjs'), vscode.Uri.joinPath(vscodeDir, 'oj-run.cjs').fsPath);
-        await fs.writeFile(settingsUri.fsPath, JSON.stringify(runnerSettings, null, 4) + '\n', 'utf8');
-    }
 }
 
 function panelHtml(folder: vscode.Uri): string {
@@ -242,7 +215,7 @@ function panelHtml(folder: vscode.Uri): string {
 </html>`;
 }
 
-export default vscode.commands.registerCommand('ojassist.initWorkspace', async (target?: vscode.Uri) => {
+export default async function initWorkspace(target?: vscode.Uri): Promise<void> {
     const folder = target || accounts.current?.root || accounts.folder()?.uri;
     if (!folder) {
         vscode.window.showErrorMessage('OJ-Assistant: 请先打开（或新建）一个文件夹再初始化。');
@@ -353,4 +326,4 @@ export default vscode.commands.registerCommand('ojassist.initWorkspace', async (
         }
     });
     panel.onDidDispose(() => { disposed = true; accountChanges.dispose(); listener.dispose(); });
-});
+}

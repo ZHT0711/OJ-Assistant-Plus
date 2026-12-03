@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "moduleResolution": "node",
+    "target": "es2020",
+    "lib": ["es2020", "esnext.disposable", "dom"],
+    "rootDir": ".",
+    "outDir": "out-tools",
+    "types": ["node", "mocha", "cheerio"],
+    "noEmitOnError": true,
+    "sourceMap": true
+  },
+  "include": ["src/**/*.ts", "scripts/**/*.ts", "build/**/*.ts", "assets/runner.ts", "emacs/**/*.ts", "smoke-test.ts", "test-weblogin.ts"],
+  "exclude": ["node_modules", "out", "out-tools", "dist", ".vscode-test"]
+}

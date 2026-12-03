@@ -1,21 +1,10 @@
 import * as vscode from 'vscode';
-import { existsSync } from 'fs';
 import { accounts } from '../account/session';
-import { parseSourceFile } from '../utils';
+import { parseSourceFile } from '../utils/sourceUtils';
 
-export default vscode.commands.registerCommand('ojassist.dataFile', () => {
-    if (vscode.window.activeTextEditor) {
-        let sourceFile = parseSourceFile(vscode.window.activeTextEditor.document.uri, accounts.forUri(vscode.window.activeTextEditor.document.uri)?.config as any, vscode.window.activeTextEditor.document.getText());
-        if (sourceFile === null) {
-            vscode.window.showErrorMessage(`OJ-Assistant: This is not a valid source code.`);
-            return "";
-        } else if (!existsSync(sourceFile.dataInputFile.fsPath)) {
-            // Cancell this session.
-            vscode.window.showErrorMessage(`OJ-Assistant: Debug cancelled due to no data input found.`);
-            vscode.commands.executeCommand('ojassist.data');
-            setTimeout(vscode.debug.stopDebugging, 10);
-        }
-        return sourceFile.dataInputFile.fsPath;
-    }
-    return "";
-});
+/** Legacy launch.json variable: resolve a path without stopping any debugger. */
+export default function dataFile(): string {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) { return ''; }
+    return parseSourceFile(editor.document.uri, accounts.forUri(editor.document.uri)?.config as any, '')?.dataInputFile.fsPath || '';
+}

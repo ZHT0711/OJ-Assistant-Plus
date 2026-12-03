@@ -6,7 +6,7 @@ Emacs 原生题库、题面侧窗、样例编辑器及评测历史。界面使�
 
 ## 安装与启动
 
-需要 Emacs 28.1 或更新版本、Node.js 18 或更新版本，以及本仓库的 npm 依赖。在仓库根目录执行 `yarn install --frozen-lockfile` 安装依赖。编译器和解释器按使用的语言安装。
+需要 Emacs 28.1 或更新版本、Node.js 18 或更新版本。开发时在仓库根目录运行 `yarn install --frozen-lockfile` 和 `npm run package`；Lisp 前端启动编译生成的 `dist/emacs-bridge.js`，运行该产物不再需要 TypeScript 或仓库的 `node_modules`。系统浏览器、编译器和解释器按使用的功能安装。
 
 当前用户的 `~/.emacs.d/user-lisp/init-oj-assistant.el` 可以接入此目录。重启 Emacs 后运行 `M-x oj-assistant`，选择一个刷题目录。`C-c j o` 同样可以打开题库，`C-u M-x oj-assistant` 可以换目录。
 
@@ -83,7 +83,8 @@ Emacs 自身配置位于 `.oj-assistant/emacs.json`，提交历史位于 `.oj-as
 在仓库根目录运行以下命令。
 
 ```powershell
-node --test emacs/test/bridge.test.cjs
+npm run test:emacs
+npm run test:tooling
 emacs -Q --batch -L emacs -l emacs/test/oj-assistant-tests.el -f ert-run-tests-batch-and-exit
 ```
 

@@ -33,7 +33,7 @@
 | ⬆️ **一键提交** | 提交前弹出**语言选择**（记忆上次选择），结果通知附带 ⏱ 运行时间与 💾 内存 |
 | 🌐 **浏览器逃生口** | 面板按钮直达题目网页，插件出 bug 也不怕 |
 | 🖥️ **浏览器登录** | 一条命令拉起 Chrome/Edge，像平常一样登录，Cookie 自动保存 |
-| ⚙️ **GUI 初始化** | 文件夹右键初始化独立刷题区；有 `.in` 自动读取，没有时在终端输入 |
+| ⚙️ **GUI 初始化** | 文件夹右键初始化独立刷题区；内置样例与自定义测试，无需 Code Runner，不覆盖已有编辑器设置 |
 | 👤 **保存平台账号** | 登录后自动保存到本机，初始化新刷题区时选择复用；支持同平台多个账号、重命名和移除 |
 
 ## 📌 支持的平台
@@ -127,7 +127,7 @@ code --install-extension oj-assistant-<版本>.vsix
 ### 2. 初始化工作区
 
 打开（或新建）一个刷题文件夹，`Ctrl+Shift+P` → **初始化刷题工作区** → 点选平台卡片。
-自动生成 `.ojassistconfig.json` 与 `.vscode/settings.json`（Run Code 自动从同名 `.in` 文件喂输入）。
+生成此文件夹的 `.ojassistconfig.json`，不修改 `.vscode/settings.json`，也不安装 Code Runner。已有 Code Runner 配置仍可自行使用。
 
 ### 3. 浏览器登录
 
@@ -148,7 +148,9 @@ Cookie 自动保存至 VS Code 凭据存储并生效（浏览器配置按工作�
    1  实验1-3：计算三个数的平均值   09-22交 ✓ 10.00分
 ```
 
-点击题目 → 自动生成代码文件并打开题面 → 点样例旁的 **Edit**，样例输入会直接写入同题号的 `.in` 文件并打开 → 回到代码文件，右键选 **Run Code** 本地运行，对照题面样例输出 → **Submit** 提交。运行依赖 VS Code 的 **Code Runner** 扩展和工作区的 `.vscode/settings.json`；`Copy` 只复制到剪贴板。
+点击题目 → 自动生成代码文件并打开题面 → 点 **运行样例**，内置测试器保存代码、编译并对比结果 → 点 **提交代码** 上传。编辑器标题栏提供同样的运行 / 提交入口，并按当前文件匹配账号或链接模式。
+
+账号题面中的 **编辑 / 自定义测试** 可修改样例或增加测试；其他操作收进 **更多操作**。**复制输入** 只复制到剪贴板，**写入 .in** 保留旧输入文件工作流，但内置测试器读取的是样例与自定义测试，不是 `.in` 文件。
 
 ### hdoj（杭电 OJ）
 
@@ -212,6 +214,30 @@ Cookie 自动保存至 VS Code 凭据存储并生效（浏览器配置按工作�
 - **腾讯网页 Token（可选）**：若验证码页面无法显示，请改用默认的 Microsoft Edge 通道。手动选择 `tencent` 时仍可使用已保存的 Token 或腾讯云官方密钥。
 - 有道/腾讯官方通道需要注册密钥（页面顶部链接），不配则自动跳过
 - 代码块与样例永不翻译；翻译失败自动切换下一通道
+
+## 🧪 开发与验证
+
+自有 JS / CJS 源文件已统一为 TypeScript，使用 TypeScript 5.9 和 Node 18 类型。`src/` 编译到 `out/`；构建配置、辅助脚本及 Emacs 测试编译到 `out-tools/`；可分发运行产物位于 `dist/`。这些生成的 JS 文件与第三方依赖不会被当作待迁移源码。
+
+```bash
+npm run check:types    # 扩展和工具链的严格类型检查
+npm run test:core       # 平台、账号、链接解析、真实多语言工具链及重构回归
+npm run test:refactor   # 缓存、增量索引、异步竞态、IME 与编辑同步
+npm run package        # 生产构建，dist 中的延迟加载分块须一并打包
+npm run test:host       # 独立 VS Code 宿主：链接与账号流程，使用测试凭据，不上传真实代码
+npm run test:emacs      # TypeScript 桥接测试（模拟账号 / 提交，真实本地工具与 DPAPI）
+npm run test:tooling    # 独立打包 CLI、兼容运行器与显式网络 / 浏览器参数保护
+npm run benchmark:startup
+node out-tools/scripts/benchmark-startup.js dist/extension.js
+```
+
+`test:host` 为每个套件创建临时工作区与独立用户配置。可设置 `OJ_VSCODE_PATH` 为本机 VS Code 可执行文件路径，避免下载测试版本；未设置时由 `vscode-test` 下载。宿主测试需要本机 C++、Python 工具链，完整核心测试还检查其他已安装语言。
+
+启动基准只测新 Node 子进程中的冷模块加载时间与 RSS 增量，不包含真实 VS Code 激活、窗口绘制或长期内存，不能作为 UI 性能数据。
+
+辅助脚本可用 `npm run compile:tools` 编译，开发时另开终端运行 `npm run watch:tools`。旧 C/C++ Code Runner 兼容入口为 `node dist/compat-runner.js <源码路径>`；内置样例测试仍是默认入口。
+
+线上检查须明确运行 `npm run smoke -- --live`；额外的错误验证码协议探测须加 `--auth-probe`。真实浏览器超时测试须运行 `npm run smoke:browser -- --browser`，使用临时配置且不登录。这些脚本不属于默认测试，不代表真实账号登录 / 在线提交已经验证。
 
 ## 📦 发布到 VS Code Marketplace
 

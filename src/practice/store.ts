@@ -1,6 +1,7 @@
 import { promises as fs, readFileSync } from 'fs';
 import * as path from 'path';
-import { PracticeProblem } from './problem';
+import type { PracticeProblem } from './problem';
+import { mapConcurrent } from '../utils/async';
 import { languageForSource } from './languages';
 
 export const PRACTICE_DIR = '.oj-assistant/practice';
@@ -33,19 +34,28 @@ export async function saveProblem(root: string, p: PracticeProblem, replace = fa
     await fs.rename(temp, file);
     return true;
 }
+function validProblem(value: any, key: string): value is PracticeProblem {
+    return value?.version === 1 && value.key === key && ['title', 'group', 'statement', 'url', 'submitUrl', 'platform'].every(field => typeof value[field] === 'string')
+        && Array.isArray(value.samples) && value.samples.length <= 100
+        && value.samples.every((sample: any) => sample && typeof sample.input === 'string' && typeof sample.output === 'string');
+}
+
+/** Read one visible collection entry, including the non-destructive removal marker. */
+export async function loadListedProblem(root: string, key: string): Promise<PracticeProblem | undefined> {
+    const dir = problemDir(root, key);
+    try {
+        if (await fs.stat(path.join(dir, '.removed')).then(() => true, () => false)) { return undefined; }
+        const problem = JSON.parse(await fs.readFile(path.join(dir, 'problem.json'), 'utf8'));
+        return validProblem(problem, key) ? problem : undefined;
+    } catch { return undefined; }
+}
+
 export async function listProblems(root: string): Promise<PracticeProblem[]> {
     const dir = path.join(root, PRACTICE_DIR);
     let keys: string[];
     try { keys = await fs.readdir(dir); } catch (err) { if (err.code === 'ENOENT') { return []; } throw err; }
-    const problems: PracticeProblem[] = [];
-    for (const key of keys.filter(k => /^[a-f0-9]{20}$/.test(k))) {
-        try {
-            if (await fs.stat(path.join(dir, key, '.removed')).then(() => true, () => false)) { continue; }
-            const p = JSON.parse(await fs.readFile(path.join(dir, key, 'problem.json'), 'utf8'));
-            if (p.version === 1 && p.key === key && typeof p.title === 'string' && Array.isArray(p.samples)) { problems.push(p); }
-        } catch { /* A broken individual cache must not hide the rest of the collection. */ }
-    }
-    return problems;
+    const problems = await mapConcurrent(keys.filter(key => /^[a-f0-9]{20}$/.test(key)), 8, key => loadListedProblem(root, key));
+    return problems.filter((problem): problem is PracticeProblem => !!problem);
 }
 
 export async function removeProblem(root: string, key: string): Promise<void> {

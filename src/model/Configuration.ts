@@ -1,4 +1,4 @@
-import { DebugConfiguration } from "vscode";
+import type { TranslateOptions } from '../utils/translate';
 
 export interface Configuration {
     credentials: OJCredential;
@@ -24,6 +24,7 @@ export class SimpleKeySecretCredential {
 }
 export interface OJAssistConfig {
     backend: string;
+    translation?: TranslateOptions;
     pathParseRule: {
         contestProblem: string,
         normalProblem: string,

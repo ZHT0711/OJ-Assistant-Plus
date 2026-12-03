@@ -1,7 +1,8 @@
 // Code Runner entry point. Works from both PowerShell and cmd on Windows.
-const fs = require('fs');
-const path = require('path');
-const { spawnSync } = require('child_process');
+import * as fs from 'fs';
+import * as path from 'path';
+import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 
 const file = process.argv[2];
 if (!file || !fs.existsSync(file)) {
@@ -17,7 +18,10 @@ if (ext !== '.c' && !cpp) {
     console.error('This runner supports C and C++ files.');
     process.exit(1);
 }
-const program = path.join(cwd, stem + (process.platform === 'win32' ? '.exe' : ''));
+// MinGW may encode a Unicode output basename incorrectly on Windows.
+// Keep existing ASCII names; use a stable, collision-resistant ASCII fallback.
+const programStem = /^[\x00-\x7f]+$/.test(stem) ? stem : 'oj-run-' + createHash('sha256').update(source).digest('hex').slice(0, 16);
+const program = path.join(cwd, programStem + (process.platform === 'win32' ? '.exe' : ''));
 const compile = spawnSync(cpp ? 'g++' : 'gcc', [
     '-O2', ...(cpp ? ['-std=c++17'] : []), '-o', path.basename(program), path.basename(source),
 ], { cwd, stdio: 'inherit', shell: false });
@@ -25,7 +29,7 @@ if (compile.error) { console.error(compile.error.message); }
 if (compile.status !== 0) { process.exit(compile.status || 1); }
 
 const input = path.join(cwd, stem + '.in');
-let fd;
+let fd: number | undefined;
 try {
     try { fd = fs.openSync(input, 'r'); }
     catch (error) { if (error.code !== 'ENOENT') { throw error; } }

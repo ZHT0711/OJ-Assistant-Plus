@@ -157,7 +157,6 @@ export function markdownToHtml(markdown: string | undefined | null): string {
 // LaTeX pre-rendering (KaTeX, bundled in assets/katex - fully offline)
 // ---------------------------------------------------------------------------
 
-import * as katex from 'katex';
 
 /**
  * Render every TeX construct in an HTML fragment to KaTeX markup:
@@ -186,6 +185,7 @@ export function renderLatex(html: string | undefined | null): string {
     for (const [pattern, displayMode] of rules) {
         out = out.replace(pattern, (whole: string, tex: string) => {
             try {
+                const katex: typeof import('katex') = require('katex');
                 const rendered = katex.renderToString(tex.trim(), {
                     displayMode,
                     throwOnError: false,

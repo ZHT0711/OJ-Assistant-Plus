@@ -1,79 +1,70 @@
 /* OJ Assistant's editor-independent service for the native Emacs frontend. */
-'use strict';
+import { promises as fs } from 'fs';
+import * as path from 'path';
+import * as os from 'os';
+import { randomBytes, createHash } from 'crypto';
+import { spawn } from 'child_process';
+import { createInterface } from 'readline';
+const Module: typeof import('module') = require('module');
+import type { OJ } from '../src/model/OJ';
+import type { ProblemInfo, SourceFile as Source } from '../src/model/Problem';
+import type { PracticeProblem, Sample } from '../src/practice/problem';
+import type { RunOptions } from '../src/practice/runner';
+import type { SubmissionJob, SubmissionRecord } from '../src/account/submissions';
+import type { Browser, ChromeReleaseChannel } from 'puppeteer-core';
+import type { ModuleHooks } from '../scripts/paths';
+import * as vscode from './vscode';
+import { Uri, setEmitter, BridgeEvent } from './vscode';
 
-const fs = require('node:fs/promises');
-const path = require('node:path');
-const os = require('node:os');
-const { randomBytes, createHash } = require('node:crypto');
-const { spawn } = require('node:child_process');
-const { pathToFileURL, fileURLToPath } = require('node:url');
-const Module = require('node:module');
-
-// Compile only this checkout's TypeScript. No VS Code installation is needed.
+// In the emitted CLI, backends use this small editor-independent API. The
+// webpack build externalizes vscode to the same shim and needs no runtime compiler.
 const sourceRoot = path.resolve(__dirname, '../src');
-const ts = require('typescript');
-require.extensions['.ts'] = (module, file) => {
-    if (!file.startsWith(sourceRoot + path.sep)) { throw new Error('Unexpected TypeScript module'); }
-    const source = require('node:fs').readFileSync(file, 'utf8');
-    const compiled = ts.transpileModule(source, { compilerOptions: {
-        module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
-    }, fileName: file });
-    module._compile(compiled.outputText, file);
-};
-
-class Uri {
-    constructor(value) {
-        this.value = value;
-        this.fsPath = value.startsWith('file:') ? fileURLToPath(value) : value;
-        this.path = this.fsPath.replace(/\\/g, '/');
-    }
-    toString() { return this.value; }
-    static file(file) { return new Uri(pathToFileURL(file).href); }
-    static parse(value) { return new Uri(value); }
-    static joinPath(uri, ...parts) { return Uri.file(path.resolve(uri.fsPath, ...parts)); }
-}
-const vscode = {
-    Uri,
-    env: { openExternal: async uri => { emit({ event: 'open', url: uri.toString() }); return true; } },
-    window: { showInputBox: async () => { throw new Error('请使用 Emacs 的登录命令或浏览器登录完成验证'); } },
-};
-const originalLoad = Module._load;
-Module._load = function (name, parent, isMain) {
+const hooks = Module as typeof Module & ModuleHooks;
+const originalLoad = hooks._load;
+hooks._load = function (name, parent, isMain) {
     if (name === 'vscode' && parent?.filename.startsWith(sourceRoot + path.sep)) { return vscode; }
     return originalLoad.call(this, name, parent, isMain);
 };
-// Backends only use the Markdown export. Avoid loading the VS Code UI barrel.
-const markdown = require('../src/utils/markdown.ts');
-const utilsFile = path.join(sourceRoot, 'utils/index.ts');
-const utilsModule = new Module(utilsFile);
-utilsModule.exports = markdown;
-utilsModule.loaded = true;
-require.cache[utilsFile] = utilsModule;
 
-const { backends, adapterFor, platformAdapters } = require('../src/backend/index.ts');
-const { identify, parseManual, problemKey, sanitizeHtml } = require('../src/practice/problem.ts');
-const { fetchProblem, collectionTargets } = require('../src/practice/importer.ts');
-const store = require('../src/practice/store.ts');
-const solutions = require('../src/practice/solutions.ts');
-const { languages, tools, languageForSource, languageById } = require('../src/practice/languages.ts');
-const { runSamples, checkTools } = require('../src/practice/runner.ts');
-const { SourceFile } = require('../src/model/Problem.ts');
-const { matchLanguages } = require('../src/account/language.ts');
-const { SubmissionTracker, recordOf, submissionAccountKey } = require('../src/account/submissions.ts');
-const { writeJson, safeMessage } = require('../src/account/credentials.ts');
-const { sampleText, validSamples } = require('../src/account/sampleData.ts');
+const { backends, adapterFor, platformAdapters }: typeof import('../src/backend') = require('../src/backend');
+const { identify, parseManual, problemKey, sanitizeHtml }: typeof import('../src/practice/problem') = require('../src/practice/problem');
+const { fetchProblem, collectionTargets }: typeof import('../src/practice/importer') = require('../src/practice/importer');
+const store: typeof import('../src/practice/store') = require('../src/practice/store');
+const solutions: typeof import('../src/practice/solutions') = require('../src/practice/solutions');
+const { languages, tools, languageForSource, languageById }: typeof import('../src/practice/languages') = require('../src/practice/languages');
+const { runSamples, checkTools }: typeof import('../src/practice/runner') = require('../src/practice/runner');
+const { SourceFile }: typeof import('../src/model/Problem') = require('../src/model/Problem');
+const { matchLanguages }: typeof import('../src/account/language') = require('../src/account/language');
+const { SubmissionTracker, recordOf, submissionAccountKey }: typeof import('../src/account/submissions') = require('../src/account/submissions');
+const { writeJson, safeMessage }: typeof import('../src/account/credentials') = require('../src/account/credentials');
+const { sampleText, validSamples }: typeof import('../src/account/sampleData') = require('../src/account/sampleData');
 
-let emit = () => {};
+export interface Credentials { [name: string]: string | undefined; }
+export interface SavedAccount { id: string; backend: string; baseUrl?: string; label: string; credentials: Credentials; }
+export interface Vault { list(): Promise<SavedAccount[]>; save(account: SavedAccount): Promise<void>; }
+interface ServiceConfig { backend: string; baseUrl?: string; accountId?: string; label?: string; credentials?: Credentials; [field: string]: unknown; }
+export type BridgeBackend = Omit<OJ, 'login'> & { login(): Promise<{ user?: string; username?: string; handle?: string }>; baseUrl?: string };
+export type BackendRegistry = Record<string, new (config: ServiceConfig) => BridgeBackend>;
+export interface ServiceOptions {
+    vault?: Vault; backends?: BackendRegistry; emit?: (value: BridgeEvent) => void;
+    pollTimeout?: number; requestTimeout?: number; pollInterval?: number; uploadTimeout?: number;
+}
+// Requests and results cross a dynamic JSON protocol. Internal caches and
+// callbacks use concrete types; this index signature is the protocol boundary.
+export interface RequestParams { root?: string; tools?: Partial<RunOptions>; [field: string]: any; }
+interface Session { server: BridgeBackend; cfg: ServiceConfig; account: string; sessionKey: string; credentials: Credentials; }
+interface CachedProblem extends PracticeProblem { kind?: 'account'; backend?: string; sessionKey?: string; id?: string; contestId?: string; functionProblem?: boolean; }
+
 const storageRoot = path.join(os.homedir(), '.oj-assistant-emacs');
 
-async function readJson(file, fallback) {
-    try { return JSON.parse(await fs.readFile(file, 'utf8')); }
-    catch (error) { if (error.code === 'ENOENT') { return fallback; } throw error; }
+async function readJson<T>(file: string, fallback?: T): Promise<T> {
+    try { return JSON.parse(await fs.readFile(file, 'utf8')) as T; }
+    catch (error) { if (error.code === 'ENOENT') { return fallback as T; } throw error; }
 }
 
 // Windows DPAPI encrypts the account catalog for the current Windows user.
 // Credentials travel over stdin, never command-line arguments or project files.
-function protect(value, decrypt = false) {
+export function protect(value: string, decrypt = false): Promise<string> {
     const script = '$ErrorActionPreference="Stop";' +
         '[void][Reflection.Assembly]::LoadWithPartialName("System.Security");' +
         '[Console]::InputEncoding=[Text.UTF8Encoding]::new();' +
@@ -81,7 +72,7 @@ function protect(value, decrypt = false) {
         '$value=[Console]::In.ReadToEnd();' + (decrypt
             ? '$bytes=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($value),$null,0);[Console]::Write([Text.Encoding]::UTF8.GetString($bytes))'
             : '$bytes=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($value),$null,0);[Console]::Write([Convert]::ToBase64String($bytes))');
-    return new Promise((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
         const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
             { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
         let output = '';
@@ -99,16 +90,18 @@ function protect(value, decrypt = false) {
     });
 }
 
-class AccountVault {
-    constructor(directory = storageRoot) { this.directory = directory; this.pending = Promise.resolve(); this.memory = []; }
-    async list() {
+export class AccountVault implements Vault {
+    private pending: Promise<void> = Promise.resolve();
+    private memory: SavedAccount[] = [];
+    constructor(private readonly directory = storageRoot) { }
+    async list(): Promise<SavedAccount[]> {
         if (process.platform !== 'win32') { return this.memory; }
         let encrypted;
         try { encrypted = await fs.readFile(path.join(this.directory, 'accounts.dpapi'), 'utf8'); }
         catch (error) { if (error.code === 'ENOENT') { return []; } throw error; }
         return JSON.parse(await protect(encrypted, true));
     }
-    save(account) {
+    save(account: SavedAccount): Promise<void> {
         const operation = this.pending.catch(() => {}).then(async () => {
             const accounts = await this.list();
             const next = [account, ...accounts.filter(item => item.id !== account.id)];
@@ -126,53 +119,54 @@ class AccountVault {
     }
 }
 
-function createService(options = {}) {
+export function createService(options: ServiceOptions = {}) {
     const vault = options.vault || new AccountVault();
-    const registry = options.backends || backends;
-    const sessions = new Map();
-    const connections = new Map();
-    const generations = new Map();
+    // SAFETY: adapters implement OJ; login identities are read only through optional string fields.
+    const registry = options.backends || backends as unknown as BackendRegistry;
+    const sessions = new Map<string, Session>();
+    const connections = new Map<string, Promise<Session>>();
+    const generations = new Map<string, number>();
     const tracker = new SubmissionTracker();
-    const cancellations = new Map();
-    const pendingUploads = new Set();
-    const locks = new Map();
-    const running = new Set();
-    const activeBrowsers = new Set();
-    const browserLogins = new Set();
-    const notify = options.emit || (() => {});
-    const canonicalRoot = root => path.resolve(root);
-    const configFile = root => path.join(root, '.oj-assistant/emacs.json');
-    const historyFile = root => path.join(root, '.oj-assistant/emacs-history.json');
-    const cacheFile = (root, key) => path.join(root, '.oj-assistant/emacs-problems', key, 'problem.json');
+    const cancellations = new Map<string, AbortController>();
+    const pendingUploads = new Set<string>();
+    const locks = new Map<string, Promise<unknown>>();
+    const running = new Set<string>();
+    const activeBrowsers = new Set<Browser>();
+    const browserLogins = new Set<string>();
+    const notify: (value: BridgeEvent) => void = options.emit || (() => {});
+    const canonicalRoot = (root: string) => path.resolve(root);
+    const configFile = (root: string) => path.join(root, '.oj-assistant/emacs.json');
+    const historyFile = (root: string) => path.join(root, '.oj-assistant/emacs-history.json');
+    const cacheFile = (root: string, key: string) => path.join(root, '.oj-assistant/emacs-problems', key, 'problem.json');
 
-    async function serial(root, fn) {
+    async function serial<T>(root: string, fn: () => Promise<T>): Promise<T> {
         const key = canonicalRoot(root);
         const operation = (locks.get(key) || Promise.resolve()).catch(() => {}).then(fn);
         locks.set(key, operation);
         try { return await operation; }
         finally { if (locks.get(key) === operation) { locks.delete(key); } }
     }
-    async function config(root) {
-        const own = await readJson(configFile(root), null);
-        const legacy = await readJson(path.join(root, '.ojassistconfig.json'), {});
-        const canonical = value => adapterFor(value)?.id || value;
+    async function config(root: string): Promise<ServiceConfig> {
+        const own = await readJson<ServiceConfig | null>(configFile(root), null);
+        const legacy = await readJson<ServiceConfig>(path.join(root, '.ojassistconfig.json'), { backend: '' });
+        const canonical = (value: string) => adapterFor(value)?.id || value;
         if (!own) { return { ...legacy, backend: canonical(legacy.backend) }; }
         const compatible = canonical(own.backend) === canonical(legacy.backend) &&
             (own.baseUrl || '') === (legacy.baseUrl || '');
-        const inherited = compatible ? legacy : {};
+        const inherited: Partial<ServiceConfig> = compatible ? legacy : {};
         return { ...inherited, ...own, backend: canonical(own.backend),
             credentials: own.accountId ? undefined : inherited.credentials };
     }
-    async function configure(root, value) {
+    async function configure(root: string, value: ServiceConfig): Promise<void> {
         await fs.mkdir(path.dirname(configFile(root)), { recursive: true });
         await writeJson(configFile(root), value);
     }
-    function invalidate(root) {
+    function invalidate(root: string): void {
         sessions.delete(root);
         connections.delete(root);
         generations.set(root, (generations.get(root) || 0) + 1);
     }
-    async function loadSession(root, generation) {
+    async function loadSession(root: string, generation: number): Promise<Session> {
         const cfg = await config(root);
         if (!registry[cfg.backend]) { throw new Error('请先初始化账号工作区并登录'); }
         const saved = (await vault.list()).find(account => account.id === cfg.accountId);
@@ -191,15 +185,17 @@ function createService(options = {}) {
         sessions.set(root, session);
         return session;
     }
-    async function connect(root) {
-        if (sessions.has(root)) { return sessions.get(root); }
-        if (connections.has(root)) { return connections.get(root); }
+    async function connect(root: string): Promise<Session> {
+        const existing = sessions.get(root);
+        if (existing) { return existing; }
+        const connection = connections.get(root);
+        if (connection) { return connection; }
         const pending = loadSession(root, generations.get(root) || 0);
         connections.set(root, pending);
         try { return await pending; }
         finally { if (connections.get(root) === pending) { connections.delete(root); } }
     }
-    async function remember(root, cfg, credentials, id, label) {
+    async function remember(root: string, cfg: Pick<ServiceConfig, 'backend' | 'baseUrl'>, credentials: Credentials, id?: string, label?: string) {
         const account = { id: id || randomBytes(12).toString('hex'), backend: cfg.backend,
             baseUrl: cfg.baseUrl, label: label || cfg.backend, credentials };
         // Verify credentials before replacing the workspace's selected account.
@@ -211,8 +207,8 @@ function createService(options = {}) {
         invalidate(root);
         return { label: account.label, persistent: process.platform === 'win32' };
     }
-    async function history(root) { return readJson(historyFile(root), []); }
-    async function persist(root, job) {
+    async function history(root: string): Promise<SubmissionRecord[]> { return readJson<SubmissionRecord[]>(historyFile(root), []); }
+    async function persist(root: string, job: SubmissionJob): Promise<void> {
         await serial(root, async () => {
             const records = await history(root);
             await fs.mkdir(path.dirname(historyFile(root)), { recursive: true });
@@ -220,25 +216,26 @@ function createService(options = {}) {
         });
         notify({ event: 'judgement', record: recordOf(job), root });
     }
-    function keyFor(session, info) {
+    function keyFor(session: Session, info: ProblemInfo): string {
         return problemKey(JSON.stringify([session.sessionKey, info.contestId || '', info.id]));
     }
-    async function getProblem(root, params) {
+    async function getProblem(root: string, params: RequestParams): Promise<CachedProblem> {
         if (!/^[a-f0-9]{20}$/.test(params.key || '')) { throw new Error('无效的题目编号'); }
         const file = params.kind === 'account' ? cacheFile(root, params.key) : path.join(store.problemDir(root, params.key), 'problem.json');
-        const problem = await readJson(file);
+        const problem = await readJson<CachedProblem | undefined>(file);
         if (!problem) { throw new Error('题目缓存不存在，请重新打开题目'); }
         return problem;
     }
-    function runOptions(params = {}) {
-        const defaults = Object.fromEntries(Object.entries(tools).map(([key, value]) => [key, value.command]));
+    function runOptions(params: RequestParams = {}): RunOptions {
+        const defaults: RunOptions = { cpp: tools.cpp.command, c: tools.c.command, python: tools.python.command, timeout: 2000 };
+        for (const key of Object.keys(tools) as Array<keyof typeof tools>) { defaults[key] = tools[key].command; }
         return { ...defaults, ...params.tools, timeout: Math.max(100, Math.min(600000, Number(params.timeout) || 2000)) };
     }
-    async function openAccount(root, params) {
+    async function openAccount(root: string, params: RequestParams) {
         const session = await connect(root);
         const info = { id: String(params.id), contestId: params.contestId == null ? undefined : String(params.contestId) };
         const key = keyFor(session, info);
-        let problem = await readJson(cacheFile(root, key));
+        let problem = await readJson<CachedProblem | undefined>(cacheFile(root, key));
         if (!problem || params.refresh) {
             let fetched;
             try { fetched = await session.server.getProblem(info); }
@@ -261,7 +258,7 @@ function createService(options = {}) {
         }
         const language = languageById(params.language || 'cpp');
         if (!language) { throw new Error('不支持的本地语言'); }
-        const relative = adapterFor(session.cfg.backend)?.solutionPath(info, language.id) || path.join('problems', `${info.id}.${language.id}`);
+        const relative = adapterFor(session.cfg.backend)?.solutionPath({ ...info, title: problem.title }, language.id) || path.join('problems', `${info.id}.${language.id}`);
         const source = path.resolve(root, relative);
         if (!source.startsWith(root + path.sep)) { throw new Error('平台返回的文件名超出工作区'); }
         await fs.mkdir(path.dirname(source), { recursive: true });
@@ -269,19 +266,19 @@ function createService(options = {}) {
         catch (error) { if (error.code !== 'EEXIST') { throw error; } }
         const metadata = path.join(root, '.oj-assistant/emacs-sources.json');
         await serial(root, async () => {
-            const files = await readJson(metadata, {});
+            const files = await readJson<Record<string, { key: string; kind: string }>>(metadata, {});
             files[path.relative(root, source)] = { key, kind: 'account' };
             await writeJson(metadata, files);
         });
         return { problem, source };
     }
-    async function poll(root, job, credentials) {
+    async function poll(root: string, job: SubmissionJob, credentials: Credentials): Promise<SubmissionRecord> {
         if (cancellations.has(job.localId)) { throw new Error('该提交正在查询中'); }
         const controller = new AbortController();
         cancellations.set(job.localId, controller);
         const token = {
             get isCancellationRequested() { return controller.signal.aborted; },
-            onCancellationRequested(listener) {
+            onCancellationRequested(listener: () => void) {
                 controller.signal.addEventListener('abort', listener, { once: true });
                 return { dispose: () => controller.signal.removeEventListener('abort', listener) };
             },
@@ -298,16 +295,16 @@ function createService(options = {}) {
         await persist(root, job);
         return recordOf(job);
     }
-    async function browserLogin(root, params) {
+    async function browserLogin(root: string, params: RequestParams) {
         const cfg = await config(root);
         const spec = adapterFor(cfg.backend)?.login;
         if (!spec) { throw new Error('该平台请使用用户名密码登录'); }
         const id = randomBytes(12).toString('hex');
         const profile = path.join(storageRoot, 'browser', cfg.backend, cfg.accountId || id);
         await fs.mkdir(profile, { recursive: true });
-        const puppeteer = require('puppeteer-core');
-        let browser, lastError;
-        for (const channel of ['msedge', 'chrome']) {
+        const puppeteer: typeof import('puppeteer-core') = require('puppeteer-core');
+        let browser: Browser | undefined, lastError: unknown;
+        for (const channel of ['msedge', 'chrome'] as ChromeReleaseChannel[]) {
             try {
                 browser = await puppeteer.launch({ channel, headless: false, defaultViewport: null,
                     userDataDir: profile, args: ['--no-first-run', '--no-default-browser-check'] });
@@ -339,7 +336,7 @@ function createService(options = {}) {
         } finally { activeBrowsers.delete(browser); await browser.close().catch(() => {}); }
     }
 
-    async function dispatch(method, params = {}) {
+    async function dispatch(method: string, params: RequestParams = {}): Promise<any> {
         params = params || {};
         const root = canonicalRoot(params.root || process.cwd());
         switch (method) {
@@ -381,7 +378,7 @@ function createService(options = {}) {
                     page.problems = page.problems.map(problem => {
                         const record = records.find(item => item.problemId === problem.id && (item.contestId || '') === (problem.contestId || '') &&
                             /accepted|已通过|得分|\d+(?:\.\d+)?\s*分/i.test(item.verdict?.result || ''));
-                        return record ? { ...problem, status: record.verdict.result === 'Accepted' ? '✓ 已AC' : record.verdict.result } : problem;
+                        return record?.verdict ? { ...problem, status: record.verdict.result === 'Accepted' ? '✓ 已AC' : record.verdict.result } : problem;
                     });
                     return { ...page, account: session.account };
                 }
@@ -394,7 +391,7 @@ function createService(options = {}) {
             }
             case 'practice-import': {
                 const targets = await collectionTargets(identify(params.url));
-                const imported = [], failed = [];
+                const imported: PracticeProblem[] = [], failed: Array<{ url: string; message: string }> = [];
                 for (const target of targets) {
                     try {
                         const problem = await fetchProblem(target);
@@ -426,13 +423,13 @@ function createService(options = {}) {
                 const source = path.resolve(params.source);
                 const practice = store.readPractice(root, source);
                 if (practice) { return { kind: 'practice', key: practice.key }; }
-                return (await readJson(path.join(root, '.oj-assistant/emacs-sources.json'), {}))[path.relative(root, source)] || null;
+                return (await readJson<Record<string, { key: string; kind: string }>>(path.join(root, '.oj-assistant/emacs-sources.json'), {}))[path.relative(root, source)] || null;
             }
             case 'problem': return getProblem(root, params);
             case 'tests': {
                 const problem = await getProblem(root, params);
                 if (params.kind !== 'account') { return problem.samples; }
-                return (await readJson(path.join(path.dirname(cacheFile(root, params.key)), 'tests.json'), { tests: problem.samples })).tests;
+                return (await readJson<{ tests: Sample[] }>(path.join(path.dirname(cacheFile(root, params.key)), 'tests.json'), { tests: problem.samples })).tests;
             }
             case 'tests-save': return serial(root, async () => {
                 if (!validSamples(params.tests)) {
@@ -450,7 +447,7 @@ function createService(options = {}) {
                 if (running.has(source)) { throw new Error('此文件正在测试'); }
                 const problem = await getProblem(root, params);
                 if (problem.functionProblem && !params.driver) { throw new Error('力扣函数题请用带前缀参数的运行命令选择自包含测试驱动'); }
-                const tests = await dispatch('tests', params);
+                const tests: Sample[] = await dispatch('tests', params);
                 if (!tests.length) { throw new Error('尚无样例，请先编辑测试'); }
                 running.add(source);
                 try {
@@ -468,9 +465,12 @@ function createService(options = {}) {
                 const sourceType = languageForSource(source)?.id;
                 const choices = matchLanguages(sourceType || '', session.server.listLanguages?.() || []).choices;
                 if (!choices.some(choice => String(choice.value) === String(params.language))) { throw new Error('提交语言与文件类型不匹配'); }
-                const file = new SourceFile(problem.id, problem.contestId, sourceType, await fs.readFile(source, 'utf8'), Uri.file(source), params.language);
+                if (!sourceType || !problem.id) { throw new Error('当前文件或账号题目元数据无效'); }
+                const problemId = problem.id;
+                // SAFETY: submission backends only read fsPath/path/toString from this URI shim.
+                const file = new SourceFile(problemId, problem.contestId, sourceType, await fs.readFile(source, 'utf8'), Uri.file(source) as unknown as Source['uri'], params.language);
                 const scope = JSON.stringify([root, session.sessionKey, problem.contestId || '', problem.id]);
-                let job;
+                let job!: SubmissionJob;
                 await serial(root, async () => {
                     const records = await history(root);
                     const rateLimitKey = submissionAccountKey(session.cfg.backend, session.server.baseUrl || session.cfg.baseUrl, session.account);
@@ -478,7 +478,7 @@ function createService(options = {}) {
                     const prior = records.find(record => record.scope === scope && !['completed', 'failed'].includes(record.state));
                     if (prior) { throw new Error('该题有未结束的提交，请从历史继续查询或到原站确认后解除阻止'); }
                     job = tracker.create({ scope, sessionKey: session.sessionKey, backend: session.cfg.backend, account: session.account,
-                        problemId: problem.id, contestId: problem.contestId, relativeFile: path.relative(root, source), language: params.language, rateLimitKey });
+                        problemId, contestId: problem.contestId, relativeFile: path.relative(root, source), language: params.language, rateLimitKey });
                     await fs.mkdir(path.dirname(historyFile(root)), { recursive: true });
                     await writeJson(historyFile(root), [recordOf(job), ...await history(root)].slice(0, 300));
                 });
@@ -503,8 +503,9 @@ function createService(options = {}) {
                 let job = tracker.jobs.get(record.localId);
                 if (!job) {
                     if (!record.recordId || !session.server.resumeSubmission) { throw new Error('平台无法恢复此提交，请在原站查看记录后解除阻止'); }
-                    const source = new SourceFile(record.problemId, record.contestId, '', '', Uri.file(path.join(root, record.relativeFile)), record.language);
-                    job = { ...record, resolver: session.server.resumeSubmission(record.recordId, source) };
+                    // SAFETY: resume implementations use the same filesystem-only URI surface.
+                    const source = new SourceFile(record.problemId, record.contestId, '', '', Uri.file(path.join(root, record.relativeFile)) as unknown as Source['uri'], record.language);
+                    job = { ...record, resolver: session.server.resumeSubmission(record.recordId, source) as SubmissionJob['resolver'] };
                     tracker.jobs.set(job.localId, job);
                 }
                 if (!job.resolver) { throw new Error('上传结果尚未确认，请查看原站记录'); }
@@ -535,15 +536,15 @@ function createService(options = {}) {
     return { dispatch, close: async () => { await Promise.allSettled([...activeBrowsers].map(browser => browser.close())); } };
 }
 
-function main() {
-    const output = value => process.stdout.write(JSON.stringify(value) + '\n');
-    emit = output;
+export function runEmacsService(): void {
+    const output = (value: unknown) => { process.stdout.write(JSON.stringify(value) + '\n'); };
+    setEmitter(output);
     // Backend diagnostics must never corrupt the JSON protocol or expose credentials.
     console.log = console.warn = console.error = () => {};
     const service = createService({ emit: output });
-    const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
     input.on('line', line => {
-        let request;
+        let request: { id: string | number | null; method: string; params?: RequestParams };
         try { request = JSON.parse(line); }
         catch { output({ id: null, error: '无效的 JSON 请求' }); return; }
         service.dispatch(request.method, request.params).then(
@@ -554,5 +555,4 @@ function main() {
     input.on('close', () => { service.close().finally(() => process.exit(0)); });
 }
 
-module.exports = { createService, AccountVault, protect };
-if (require.main === module) { main(); }
+if (require.main === module) { runEmacsService(); }

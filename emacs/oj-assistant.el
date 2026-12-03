@@ -114,10 +114,10 @@ Keys are cpp, c, python, node, javac, java, go and rust."
 
 (defun oj-assistant--start ()
   (unless (process-live-p oj-assistant--process)
-    (let ((bridge (expand-file-name "bridge.cjs" oj-assistant--directory))
+    (let ((bridge (expand-file-name "../dist/emacs-bridge.js" oj-assistant--directory))
           (node (executable-find oj-assistant-node-command)))
       (unless node (user-error "找不到 Node.js，请设置 oj-assistant-node-command"))
-      (unless (file-readable-p bridge) (user-error "找不到后台服务 %s" bridge))
+      (unless (file-readable-p bridge) (user-error "找不到后台服务 %s，请在仓库根目录运行 npm run package" bridge))
       (setq oj-assistant--process
             (make-process :name "oj-assistant" :command (list node bridge)
                           :buffer nil :stderr (get-buffer-create " *oj-assistant-service*")

@@ -87,7 +87,7 @@ export async function run(): Promise<void> {
         assert.ok(samples?.[0].passed, 'real account C++ sample passes');
         await vscode.commands.executeCommand('ojassist.accountTests', cpp);
         assert.ok(testPanel && testMessage);
-        const epoch = Number(/epoch:(\d+)/.exec(testPanel!.webview.html)![1]);
+        const epoch = Number(/const epoch=(\d+)/.exec(testPanel!.webview.html)![1]);
         testMessage!({ epoch, command: 'save', tests: [{ input: '-10 20\n', output: '10\n' }] });
         const custom = await vscode.commands.executeCommand<any[]>('ojassist.runAccountSamples', cpp);
         assert.ok(custom?.[0].passed, 'custom account test persists and executes');
@@ -97,6 +97,7 @@ export async function run(): Promise<void> {
         assert.strictEqual(pyRecord.language, 31, 'Python does not inherit global C++ language');
         const pyServer = api.accounts.get(roots[1]).server as FixtureOJ;
         assert.strictEqual(pyServer.posts[0].language, 31); assert.strictEqual(cppServer.posts.length, 1);
+        await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(python));
         await vscode.commands.executeCommand('ojassistant.problemInfoView.focus');
         await until(() => statement?.lastContent?.title?.includes('fixture-student-1'), 'account statement after workspace switch');
         assert.ok(statement.lastContent.title.includes('fixture-student-1'), 'same problem ID uses the new account statement');
@@ -132,6 +133,9 @@ export async function run(): Promise<void> {
         const parentConfig = await fs.readFile(configFile, 'utf8');
         const nested = vscode.Uri.joinPath(roots[0], 'HDOJ');
         await fs.mkdir(nested.fsPath);
+        await fs.mkdir(path.join(nested.fsPath, '.vscode'));
+        const nestedSettings = '{"editor.tabSize":3}\n';
+        await fs.writeFile(path.join(nested.fsPath, '.vscode', 'settings.json'), nestedSettings);
         api.accounts.select(roots[1]);
         await vscode.commands.executeCommand('ojassist.initWorkspace', nested);
         assert.ok(initPanel && initMessage, 'folder initialization opens platform picker');
@@ -141,7 +145,8 @@ export async function run(): Promise<void> {
         const nestedConfig = JSON.parse(await fs.readFile(nestedFile, 'utf8'));
         assert.strictEqual(nestedConfig.backend, 'hdoj');
         assert.strictEqual(await fs.readFile(configFile, 'utf8'), parentConfig, 'nested init preserves parent platform');
-        assert.ok(await fs.stat(path.join(nested.fsPath, '.vscode', 'oj-run.cjs')));
+        assert.strictEqual(await fs.readFile(path.join(nested.fsPath, '.vscode', 'settings.json'), 'utf8'), nestedSettings, 'initialization preserves user editor settings');
+        await assert.rejects(() => fs.stat(path.join(nested.fsPath, '.vscode', 'oj-run.cjs')), { code: 'ENOENT' });
         const menu = extension.packageJSON.contributes.menus['explorer/context'];
         assert.ok(menu.some((item: any) => item.command === 'ojassist.initWorkspace' && item.when.includes('explorerResourceIsFolder')));
         const hdoj = api.backends.hdoj;
@@ -191,7 +196,7 @@ export async function run(): Promise<void> {
             assert.strictEqual(api.accounts.get(nested).state, 'ready', 'startup discovery reloads nested configs');
             assert.ok(api.accounts.roots.some((root: vscode.Uri) => root.toString() === nested.toString()), 'nested folder appears in account switcher');
             await fs.unlink(nestedFile);
-            assert.strictEqual(api.accounts.forUri(nestedSource).root.toString(), roots[0].toString(), 'removed nested config falls back to parent');
+            await until(() => api.accounts.forUri(nestedSource).root.toString() === roots[0].toString(), 'config deletion watcher invalidates cached roots');
             assert.strictEqual(await fs.readFile(configFile, 'utf8'), parentConfig);
             const originalWarning = vscode.window.showWarningMessage;
             try {
@@ -251,7 +256,11 @@ export async function run(): Promise<void> {
             await initMessage!({ command: 'login', backend: 'codeforces', label: 'CF 主号' });
             assert.ok(passwordHidden);
             assert.strictEqual(api.accounts.get(cfRoot).state, 'ready');
-            const cfAccount = (await api.accounts.library.list('codeforces')).find((account: any) => account.username === 'fixture-cf-student-' + accountSuffix);
+            // Backend fixtures use asynchronous discovery and account-library updates.
+            await until(async () => (await api.accounts.library.list('codeforces')).some((account: any) => account.username === 'fixture-cf-student-' + accountSuffix), 'saved password login account');
+            const cfAccounts = await api.accounts.library.list('codeforces');
+            const cfAccount = cfAccounts.find((account: any) => account.username === 'fixture-cf-student-' + accountSuffix);
+            assert.ok(cfAccount, 'saved password login account missing: ' + JSON.stringify(cfAccounts));
             assert.strictEqual(cfAccount.label, 'CF 主号');
             assert.strictEqual((await api.accounts.library.credentials(cfAccount.id, 'codeforces')).credentials.password, 'fixture-private-password');
             assert.ok(!(await fs.readFile(path.join(cfRoot.fsPath, '.ojassistconfig.json'), 'utf8')).includes('fixture-private-password'));

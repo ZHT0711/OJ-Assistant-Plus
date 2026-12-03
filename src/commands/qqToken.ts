@@ -14,7 +14,7 @@ const puppeteer = require('puppeteer-core');
  * sane way to solve it, so: open fanyi.qq.com in the shared browser profile,
  * let the user pass the captcha, then harvest localStorage.tokenInfo.
  */
-export default vscode.commands.registerCommand('ojassist.qqTranslateToken', async () => {
+export default async function qqTranslateToken(): Promise<void> {
     await vscode.window.withProgress({
         cancellable: true,
         location: vscode.ProgressLocation.Notification,
@@ -59,7 +59,7 @@ export default vscode.commands.registerCommand('ojassist.qqTranslateToken', asyn
             if (browser) { await browser.close().catch(() => undefined); }
         }
     });
-});
+}
 
 async function saveTencentToken(token: string, expiration?: number): Promise<void> {
     const folder = vscode.workspace.workspaceFolders?.[0];

@@ -1,11 +1,10 @@
-'use strict';
-// Bundle KaTeX styling (CSS + woff2/woff fonts) into assets/katex so the
-// problem webview renders math fully offline - no CDN dependency.
-const fs = require('fs');
-const path = require('path');
+// Bundle KaTeX styling (CSS + woff2/woff fonts) for offline webviews.
+import * as fs from 'fs';
+import * as path from 'path';
+import { projectRoot } from './paths';
 
-const src = path.join(__dirname, '..', 'node_modules', 'katex', 'dist');
-const dst = path.join(__dirname, '..', 'assets', 'katex');
+const src = path.join(projectRoot, 'node_modules', 'katex', 'dist');
+const dst = path.join(projectRoot, 'assets', 'katex');
 
 fs.rmSync(dst, { recursive: true, force: true });
 fs.mkdirSync(path.join(dst, 'fonts'), { recursive: true });

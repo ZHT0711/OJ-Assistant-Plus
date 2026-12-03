@@ -29,7 +29,7 @@ const puppeteer = require('puppeteer-core');
  * a single click.
  */
 
-export default vscode.commands.registerCommand('ojassist.webLogin', async (target?: vscode.Uri | string, options?: { newAccount?: boolean; label?: string }) => {
+export default async function webLogin(target?: vscode.Uri | string, options?: { newAccount?: boolean; label?: string }): Promise<void> {
     const root = typeof target === 'string' ? vscode.Uri.parse(target) : target || accounts.current?.root || accounts.folder()?.uri;
     if (!root || (vscode.workspace as any).isTrusted === false) { vscode.window.showWarningMessage('请打开并信任账号工作区，再进行浏览器登录'); return; }
     const file = path.join(root.fsPath, '.ojassistconfig.json');
@@ -134,7 +134,7 @@ export default vscode.commands.registerCommand('ojassist.webLogin', async (targe
             }
         }
     });
-});
+}
 
 /** Try Chrome first, then Edge (always present on Windows 10/11). */
 async function launchBrowser(profile: string): Promise<any> {

@@ -132,11 +132,13 @@
     (insert "{}")
     (should-error (oj-assistant-save-tests) :type 'user-error)))
 
-(ert-deftest oj-local-config-binds-standard-prefix ()
-  (let ((file (expand-file-name "user-lisp/init-oj-assistant.el" user-emacs-directory)))
-    (unless (file-readable-p file) (ert-skip "Local integration is specific to this Emacs configuration"))
-    (load file nil t))
-  (should (eq (key-binding (kbd "C-c j o")) #'oj-assistant))
-  (should (memq #'oj-assistant-maybe-enable find-file-hook)))
+(ert-deftest oj-documented-integration-binds-standard-prefix ()
+  ;; Exercise the documented setup in isolation from the machine's init files.
+  (let ((global-map (copy-keymap global-map))
+        (find-file-hook (copy-sequence find-file-hook)))
+    (global-set-key (kbd "C-c j") oj-assistant-command-map)
+    (add-hook 'find-file-hook #'oj-assistant-maybe-enable)
+    (should (eq (key-binding (kbd "C-c j o")) #'oj-assistant))
+    (should (memq #'oj-assistant-maybe-enable find-file-hook))))
 
 ;;; oj-assistant-tests.el ends here
