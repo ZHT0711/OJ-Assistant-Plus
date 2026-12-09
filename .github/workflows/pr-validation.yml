@@ -1,0 +1,49 @@
+name: Extension PR validation
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extension-pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Core tests and VSIX
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - run: yarn install --frozen-lockfile --non-interactive
+
+      - name: Build VSIX without publishing
+        run: npx --yes @vscode/vsce@4.1.1 package --no-dependencies -o "$RUNNER_TEMP/oj-assistant-plus.vsix"
+
+      - name: Verify packaged extension
+        run: |
+          python3 - "$RUNNER_TEMP/oj-assistant-plus.vsix" <<'PY'
+          import json, sys, zipfile
+          from pathlib import Path, PurePosixPath
+
+          expected = json.loads(Path("package.json").read_text())
+          with zipfile.ZipFile(sys.argv[1]) as package:
+              assert package.testzip() is None, "corrupt VSIX"
+              assert package.getinfo("extension.vsixmanifest").file_size > 0
+              manifest = json.loads(package.read("extension/package.json"))
+              for field in ("publisher", "name", "version", "main"):
+                  assert manifest[field] == expected[field], f"packaged {field} differs"
+              entry = str(PurePosixPath("extension") / manifest["main"])
+              assert package.getinfo(entry).file_size > 0, "missing bundled entrypoint"
+          PY
+
+      - name: Run existing core tests
+        run: yarn test:core
