@@ -206,24 +206,15 @@ Cookie 自动保存至 VS Code 凭据存储并生效（浏览器配置按工作�
 
 发布者 ID `skowosy`，扩展 ID `skowosy.oj-assistant-plus`。
 
-1. 生成 PAT：[dev.azure.com](https://dev.azure.com) → 用户设置 → **Personal access tokens** → **New Token**
-   - **Organization** 选 `All accessible organizations`（选成某个具体组织是最常见的 401/403 原因）
-   - **Scopes** 选 `Custom defined` → Show all scopes → 勾 **Marketplace → Manage**
-2. 安装 vsce 并登录：
-   ```bash
-   npm i -g @vscode/vsce
-   vsce login skowosy          # 粘贴上一步的 PAT
-   ```
-3. 打包并发布（`vscode:prepublish` 会自动跑 webpack，无需手动 `yarn run package`）：
-   ```bash
-   vsce package --no-dependencies     # 产出 oj-assistant-plus-<版本>.vsix
-   vsce publish --no-dependencies     # 或登录管理后台手动上传该 vsix
-   ```
+只需本地安装时，打包 VSIX 即可，不需要发布凭据。`vscode:prepublish` 会自动运行 webpack：
 
-> ⚠️ Azure DevOps 的 global PAT 将于 **2026-12-01** 全部停用，之后需改用 Entra ID：
-> `vsce publish --azure-credential`。详见
-> [官方发布文档](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#secure-automated-publishing-to-visual-studio-marketplace)。
-> 若使用仓库自带的 GitHub Actions，需先新建名为 `VSCE_PAT` 的 secret。
+```bash
+npx --yes @vscode/vsce package --no-dependencies -o ./oj-assistant-plus.vsix
+```
+
+推送 `v*` 标签后，工作流只打包一次，将同一个 VSIX 发布到 Marketplace 并附在 GitHub Release。每周预览只发布 GitHub 预发布版，不访问 Marketplace。
+
+**发布认证：** 当前标签工作流仍读取已有的 `VSCE_PAT`。Azure DevOps 全局 PAT 已于 2026-12-01 退役，不要按旧教程新建全局 PAT。迁移到 GitHub Actions 的 Trusted Publishing 时，发布者须先在 Marketplace 为此仓库的 `deploy.yml` 配置信任策略，再将发布步骤切换到 OIDC；两者缺一不可。见[官方发布说明](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#publish-with-github-actions-and-trusted-publishing)。
 
 ## 🙏 致谢
 
