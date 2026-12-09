@@ -117,9 +117,25 @@ suite('Local sample runner', function () {
         const r = await execute(process.execPath, ['-e', 'while(true){}'], root, '', 200);
         assert.strictEqual(r.timedOut, true);
     });
+    test('allows output at the exact byte limit', async () => {
+        const limit = 1024 * 1024;
+        const input = '界'.repeat(Math.floor(limit / 3)) + 'x';
+        assert.strictEqual(Buffer.byteLength(input), limit);
+        const r = await execute(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], root, input, 5000);
+        assert.strictEqual(r.code, 0);
+        assert.strictEqual(r.timedOut, false);
+        assert.strictEqual(r.overflow, false);
+        assert.ok(r.stdout === input, 'the entire allowed UTF-8 output is retained');
+    });
     test('bounds runaway output', async () => {
-        const r = await execute(process.execPath, ['-e', 'while(true)process.stdout.write("x".repeat(65536))'], root, '', 5000);
-        assert.strictEqual(r.overflow, true); assert.ok(r.stdout.length <= 1024 * 1024);
+        const limit = 1024 * 1024;
+        // A finite, backpressure-aware echo delivers the cap plus one byte to the parent.
+        // Remain alive beyond the watchdog so a mere truncation without stopping the child fails.
+        const echoAndWait = 'process.stdin.pipe(process.stdout); setTimeout(() => {}, 10000)';
+        const r = await execute(process.execPath, ['-e', echoAndWait], root, 'x'.repeat(limit + 1), 5000);
+        assert.strictEqual(r.overflow, true);
+        assert.strictEqual(r.timedOut, false, 'the output limit, not the watchdog, stopped the process');
+        assert.ok(Buffer.byteLength(r.stdout) <= limit);
     });
     test('nonzero exit and stderr remain visible', async () => {
         const r = await execute(process.execPath, ['-e', 'console.error("oops");process.exit(7)'], root, '', 2000);
